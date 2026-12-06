@@ -27,7 +27,7 @@ def test_dvwa_public_session_closes_without_credentials():
     public.__exit__.assert_called_once()
 
 
-def test_dvwa_authenticated_session_closes_when_check_fails():
+def test_dvwa_runs_checks_and_closes_session_when_security_level_read_fails():
     public = mock_context_session()
     authenticated = MagicMock()
 
@@ -37,21 +37,30 @@ def test_dvwa_authenticated_session_closes_when_check_fails():
         patch.object(dvwa, "check_cors_credentials_misconfig", return_value=[]),
         patch.object(dvwa, "check_unauthenticated_access", return_value=[]),
         patch.object(dvwa, "login_dvwa", return_value=authenticated),
-        patch.object(dvwa, "get_dvwa_security_level", return_value="low"),
         patch.object(
-            dvwa, "set_dvwa_security",
+            dvwa,
+            "get_dvwa_security_level",
             side_effect=RuntimeError("simulated failure"),
         ),
+        patch.object(dvwa, "check_rate_limit", return_value=[]),
+        patch.object(dvwa, "check_sql_injection_error_based", return_value=[]),
+        patch.object(dvwa, "check_sql_injection_boolean", return_value=[]),
+        patch.object(dvwa, "check_reflected_xss", return_value=[]),
+        patch.object(dvwa, "check_verbose_error_handling", return_value=[]),
     ):
         findings, account = dvwa.run_dvwa_checks(
             username="admin",
             password="test-password",
         )
 
-    assert findings == []
-    assert account is None
+    assert account == {
+        "username": "admin",
+        "authenticated": True,
+        "security_level": None,
+    }
     assert any(check["status"] == "error" for check in findings.check_results)
     assert any(check["status"] == "skipped" for check in findings.check_results)
+    assert any(check["status"] == "passed" for check in findings.check_results)
     public.__exit__.assert_called_once()
     authenticated.close.assert_called_once()
 
@@ -65,7 +74,6 @@ def test_juice_shop_primary_session_closes_after_anonymous_scan():
         patch.object(juice, "check_juice_shop_search_errors", return_value=[]),
         patch.object(juice, "check_juice_shop_endpoint_errors", return_value=[]),
         patch.object(juice, "check_juice_shop_reflected_input", return_value=[]),
-        patch.object(juice, "check_juice_shop_security_headers", return_value=[]),
         patch.object(juice, "check_juice_shop_anonymous_basket_access", return_value=[]),
         patch.object(juice, "check_juice_shop_anonymous_admin_access", return_value=[]),
     ):
@@ -89,7 +97,6 @@ def test_juice_shop_both_sessions_close_after_cross_account_scan():
         patch.object(juice, "check_juice_shop_search_errors", return_value=[]),
         patch.object(juice, "check_juice_shop_endpoint_errors", return_value=[]),
         patch.object(juice, "check_juice_shop_reflected_input", return_value=[]),
-        patch.object(juice, "check_juice_shop_security_headers", return_value=[]),
         patch.object(juice, "check_juice_shop_anonymous_basket_access", return_value=[]),
         patch.object(juice, "check_juice_shop_anonymous_admin_access", return_value=[]),
         patch.object(juice, "login_juice_shop"),
@@ -126,7 +133,6 @@ def test_juice_shop_reports_cross_account_check_failure_as_not_completed():
         patch.object(juice, "check_juice_shop_search_errors", return_value=[]),
         patch.object(juice, "check_juice_shop_endpoint_errors", return_value=[]),
         patch.object(juice, "check_juice_shop_reflected_input", return_value=[]),
-        patch.object(juice, "check_juice_shop_security_headers", return_value=[]),
         patch.object(juice, "check_juice_shop_anonymous_basket_access", return_value=[]),
         patch.object(juice, "check_juice_shop_anonymous_admin_access", return_value=[]),
         patch.object(juice, "login_juice_shop"),
@@ -164,16 +170,20 @@ def test_juice_shop_reports_cross_account_check_failure_as_not_completed():
     secondary.__exit__.assert_called_once()
 
 
-def test_injection_runner_marks_checks_skipped_after_security_setup_failure():
+def test_injection_runner_keeps_checks_read_only_when_security_level_is_unavailable():
     authenticated = MagicMock()
 
     with (
         patch.object(injection, "login_dvwa", return_value=authenticated),
         patch.object(
             injection,
-            "set_dvwa_security",
+            "get_dvwa_security_level",
             side_effect=RuntimeError("simulated failure"),
         ),
+        patch.object(injection, "check_sql_injection_error_based", return_value=[]),
+        patch.object(injection, "check_sql_injection_boolean", return_value=[]),
+        patch.object(injection, "check_reflected_xss", return_value=[]),
+        patch.object(injection, "check_verbose_error_handling", return_value=[]),
     ):
         findings = injection.run_injection_checks(
             username="admin",
@@ -181,14 +191,9 @@ def test_injection_runner_marks_checks_skipped_after_security_setup_failure():
         )
 
     assert any(check["status"] == "error" for check in findings.check_results)
-    skipped = [check for check in findings.check_results if check["status"] == "skipped"]
-    assert {check["label"] for check in skipped} == {
-        "SQL error handling",
-        "SQL response behavior",
-        "Reflected XSS",
-        "Verbose error handling",
-        "Stored XSS",
-    }
+    assert any(check["label"] == "SQL error handling" and check["status"] == "passed" for check in findings.check_results)
+    stored_xss = next(check for check in findings.check_results if check["label"] == "Stored XSS")
+    assert stored_xss["status"] == "skipped"
     authenticated.close.assert_called_once()
 
 
@@ -204,7 +209,6 @@ def test_juice_shop_primary_session_closes_when_check_fails():
             side_effect=RuntimeError("simulated failure"),
         ),
         patch.object(juice, "check_juice_shop_reflected_input", return_value=[]),
-        patch.object(juice, "check_juice_shop_security_headers", return_value=[]),
         patch.object(juice, "check_juice_shop_anonymous_basket_access", return_value=[]),
         patch.object(juice, "check_juice_shop_anonymous_admin_access", return_value=[]),
     ):
@@ -225,22 +229,27 @@ def test_dvwa_stored_xss_is_disabled_by_default():
         patch.object(dvwa, "check_cors_credentials_misconfig", return_value=[]),
         patch.object(dvwa, "check_unauthenticated_access", return_value=[]),
         patch.object(dvwa, "login_dvwa", return_value=authenticated),
-        patch.object(dvwa, "set_dvwa_security"),
         patch.object(dvwa, "get_dvwa_security_level", return_value="low"),
         patch.object(dvwa, "check_rate_limit", return_value=[]),
         patch.object(dvwa, "check_sql_injection_error_based", return_value=[]),
         patch.object(dvwa, "check_sql_injection_boolean", return_value=[]),
         patch.object(dvwa, "check_reflected_xss", return_value=[]),
-        patch.object(dvwa, "check_stored_xss") as stored_xss,
         patch.object(dvwa, "check_verbose_error_handling", return_value=[]),
     ):
-        dvwa.run_dvwa_checks(username="admin", password="test-password")
+        findings, _account = dvwa.run_dvwa_checks(
+            username="admin",
+            password="test-password",
+        )
 
-    stored_xss.assert_not_called()
+    stored_xss_check = next(
+        check for check in findings.check_results if check["label"] == "Stored XSS"
+    )
+    assert stored_xss_check["status"] == "skipped"
+    assert "persistent test data" in stored_xss_check["detail"]
     authenticated.close.assert_called_once()
 
 
-def test_dvwa_stored_xss_runs_only_when_explicitly_enabled():
+def test_dvwa_stored_xss_stays_skipped_when_opt_in_flag_is_enabled():
     public = mock_context_session()
     authenticated = MagicMock()
 
@@ -250,20 +259,22 @@ def test_dvwa_stored_xss_runs_only_when_explicitly_enabled():
         patch.object(dvwa, "check_cors_credentials_misconfig", return_value=[]),
         patch.object(dvwa, "check_unauthenticated_access", return_value=[]),
         patch.object(dvwa, "login_dvwa", return_value=authenticated),
-        patch.object(dvwa, "set_dvwa_security"),
         patch.object(dvwa, "get_dvwa_security_level", return_value="low"),
         patch.object(dvwa, "check_rate_limit", return_value=[]),
         patch.object(dvwa, "check_sql_injection_error_based", return_value=[]),
         patch.object(dvwa, "check_sql_injection_boolean", return_value=[]),
         patch.object(dvwa, "check_reflected_xss", return_value=[]),
-        patch.object(dvwa, "check_stored_xss", return_value=[] ) as stored_xss,
         patch.object(dvwa, "check_verbose_error_handling", return_value=[]),
     ):
-        dvwa.run_dvwa_checks(
+        findings, _account = dvwa.run_dvwa_checks(
             username="admin",
             password="test-password",
             include_intrusive_checks=True,
         )
 
-    stored_xss.assert_called_once()
+    stored_xss_check = next(
+        check for check in findings.check_results if check["label"] == "Stored XSS"
+    )
+    assert stored_xss_check["status"] == "skipped"
+    assert "persistent test data" in stored_xss_check["detail"]
     authenticated.close.assert_called_once()

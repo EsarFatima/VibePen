@@ -5,7 +5,6 @@ from detector.dynamic.auth_bypass_checks import check_unauthenticated_access
 from detector.dynamic.auth_session import (
     get_dvwa_security_level,
     login_dvwa,
-    set_dvwa_security,
 )
 from detector.dynamic.cors_checks import (
     check_cors_credentials_misconfig,
@@ -18,7 +17,7 @@ from detector.dynamic.injection_checks import (
 )
 from detector.dynamic.rate_limit_checks import check_rate_limit
 from detector.dynamic.results import ScanResults, merge_results, run_checks
-from detector.dynamic.xss_checks import check_reflected_xss, check_stored_xss
+from detector.dynamic.xss_checks import check_reflected_xss
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +74,7 @@ def run_dvwa_checks(
         )
 
     authenticated_checks = [
+        "Current security level",
         "Rate limiting",
         "SQL error handling",
         "SQL response behavior",
@@ -99,11 +99,15 @@ def run_dvwa_checks(
 
     if not username:
         for check in authenticated_checks:
-            reason = (
-                "Stored XSS is disabled unless explicitly opted in."
-                if check == "Stored XSS"
-                else "DVWA credentials were not configured."
-            )
+            if check == "Stored XSS":
+                reason = "Stored XSS was skipped because it submits persistent test data."
+            elif check == "Current security level":
+                reason = (
+                    "The current DVWA security level was not read because "
+                    "credentials were not configured."
+                )
+            else:
+                reason = "DVWA credentials were not configured."
             public_results.add_skipped("DVWA", check, reason)
         return public_results, None
 
@@ -128,28 +132,27 @@ def run_dvwa_checks(
         return public_results, None
 
     try:
+        security_results = ScanResults()
         try:
-            set_dvwa_security(session, base_url, security_level)
             actual_level = get_dvwa_security_level(session, base_url)
-            if actual_level != security_level:
-                raise RuntimeError("The requested DVWA security level was not confirmed.")
         except Exception as error:
             logger.warning(
-                "DVWA security-level setup could not complete (error_type=%s).",
+                "DVWA security level could not be read (error_type=%s).",
                 type(error).__name__,
             )
-            public_results.add_error(
+            actual_level = None
+            security_results.add_error(
                 "DVWA",
-                "Security-level setup",
-                "The requested DVWA security level could not be confirmed.",
+                "Current security level",
+                "The current DVWA security level could not be read; scan checks still ran without changing it.",
             )
-            for check in authenticated_checks:
-                public_results.add_skipped(
+        else:
+            if actual_level != security_level:
+                security_results.add_skipped(
                     "DVWA",
-                    check,
-                    "Authenticated checks were skipped because security-level setup failed.",
+                    "Requested security level",
+                    "DVWA was left at its current security level; the scanner does not change target configuration.",
                 )
-            return public_results, None
 
         sqli_url = f"{base_url}/vulnerabilities/sqli/"
         authenticated_results = run_checks(
@@ -188,31 +191,24 @@ def run_dvwa_checks(
             ],
         )
 
-        if include_intrusive_checks:
-            intrusive_results = run_checks(
-                "DVWA",
-                [
-                    (
-                        "Stored XSS",
-                        lambda: check_stored_xss(
-                            session,
-                            f"{base_url}/vulnerabilities/xss_s/",
-                            "txtName",
-                            "mtxMessage",
-                        ),
-                    ),
-                ],
-            )
-        else:
-            intrusive_results = ScanResults()
-            intrusive_results.add_skipped(
-                "DVWA",
-                "Stored XSS",
-                "Stored XSS may leave persistent test data; explicit opt-in is required.",
-            )
+        intrusive_results = ScanResults()
+        intrusive_results.add_skipped(
+            "DVWA",
+            "Stored XSS",
+            (
+                "Stored XSS was not run because it submits persistent test data."
+                if include_intrusive_checks
+                else "Stored XSS was skipped because it submits persistent test data."
+            ),
+        )
 
         return (
-            merge_results(public_results, authenticated_results, intrusive_results),
+            merge_results(
+                public_results,
+                security_results,
+                authenticated_results,
+                intrusive_results,
+            ),
             {
                 "username": username,
                 "authenticated": True,

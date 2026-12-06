@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
-import { loadHistoryForUser, mapReport, readUploadScanReport, type HistoryEntry } from './TemplateHome'
+import { loadHistoryForUser, mapReport, readUploadScanReport, ReportView, type HistoryEntry } from './TemplateHome'
 
 describe('ZIP scan responses', () => {
   it('uses the server error detail for failed scans', async () => {
@@ -106,6 +108,57 @@ describe('production scan report mapping', () => {
     expect(mapped.findings).toHaveLength(1)
     expect(mapped.findings[0]?.label).toBe('API key exposed')
     expect(mapped.checks).toEqual([])
+  })
+
+  it('renders findings, failed and skipped checks, and browser inspection status', () => {
+    const markup = renderToStaticMarkup(createElement(ReportView, {
+      report: {
+        target: 'https://example.test',
+        risk_score: 2,
+        scan_status: 'partial',
+        findings: [{
+          type: 'insecure_session_cookie',
+          severity: 'medium',
+          title: 'Session cookie needs review',
+          evidence: 'Secure attribute was not set.',
+        }],
+        check_results: [
+          { id: 'headers', label: 'HTTP posture', status: 'finding', detail: 'A finding was returned.' },
+          { id: 'browser', label: 'Browser secret scan', status: 'error', detail: 'Some pages were not inspected.' },
+          { id: 'auth', label: 'Authenticated checks', status: 'skipped', detail: 'Test credentials were not configured.' },
+        ],
+        scanner_errors: [{
+          scanner: 'Browser secret scan',
+          check: 'Crawled JavaScript',
+          message: 'Some crawled pages or scripts could not be fully inspected.',
+        }],
+        browser_observations: {
+          pages: [
+            { url: 'https://example.test/', status: 'inspected' },
+            { url: 'https://example.test/account', status: 'error', detail: 'This page could not be fully inspected.' },
+          ],
+          links_inspected: 1,
+          forms_inspected: 2,
+          scripts_discovered: 3,
+          scripts_inspected: 2,
+          api_observations: [{ method: 'GET', url: 'https://example.test/api/profile', status: 200 }],
+          blocked_requests: 1,
+          out_of_scope_requests_blocked: 1,
+          resource_limit_reached: false,
+          link_limit_reached: false,
+          page_limit_reached: false,
+          secret_scan_incomplete: true,
+        },
+      },
+    }))
+
+    expect(markup).toContain('Session cookie needs review')
+    expect(markup).toContain('class="error"')
+    expect(markup).toContain('class="skipped"')
+    expect(markup).toContain('Some crawled pages or scripts could not be fully inspected.')
+    expect(markup).toContain('1 of 2 pages inspected')
+    expect(markup).toContain('GET · HTTP 200')
+    expect(markup).toContain('out-of-scope requests were blocked')
   })
 })
 

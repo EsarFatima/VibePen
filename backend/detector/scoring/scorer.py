@@ -48,10 +48,17 @@ SCORING_RULES = {
     },
     "missing_security_headers": {
         "severity": "low",
-        "confidence": 0.95,
+        "confidence": 0.7,
         "title": "Some browser safety settings are missing",
-        "description": "The website does not tell browsers to apply several helpful safety restrictions.",
-        "remediation": "Add a Content Security Policy, Referrer Policy, and Permissions Policy appropriate for the application.",
+        "description": "Recommended browser-policy headers were absent from the observed response. This is a hardening observation, not proof of exploitability.",
+        "remediation": "Review and configure Content Security Policy, Referrer Policy, Permissions Policy, content-type and framing protections, and HSTS where appropriate.",
+    },
+    "insecure_session_cookie": {
+        "severity": "medium",
+        "confidence": 0.8,
+        "title": "An authentication/session cookie is missing security attributes",
+        "description": "The observed authentication/session cookie lacks one or more browser protections.",
+        "remediation": "Set Secure and HttpOnly on authentication/session cookies and choose an appropriate SameSite policy.",
     },
     "insecure_transport": {
         "severity": "high",

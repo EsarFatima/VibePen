@@ -345,8 +345,9 @@ Open `http://localhost:8443/` and enter a target such as `http://localhost:3000`
 - **ZIP upload scan** (`POST /api/scan/upload`): every path in the archive is checked before extracting, 100 MB limit, Semgrep scan, results scored with the shared scorer.
 - **Semgrep rules** (`backend/detector/rules.yaml`): OpenAI keys, generic API keys, hardcoded passwords, secrets in public env variables (`VITE_`, `NEXT_PUBLIC_`, `REACT_APP_`), and open database rules (`allow read, write: if true`).
 - **npm package existence check** (`backend/detector/package_checker.py`): flags dependencies that do not exist on npm (AI-invented names, "slopsquatting"). Runs on ZIP uploads.
-- **Playwright crawler** (`backend/scanners/playwright_crawler.py`): opens the site in a real browser and lists pages, forms, JavaScript files and background requests. It never leaves the site it was given.
-- **JavaScript secret scan** (`backend/scanners/web_scan.py`): reads every JavaScript file the crawler found and checks for leaked keys using the patterns in `secret_scanner.py`. Runs inside `/api/scan` after the domain ownership check.
+- **Playwright crawler** (`backend/scanners/playwright_crawler.py`): opens the site in a real browser and records inspected pages, same-origin links, forms, scripts and background requests. It is bounded to 10 pages, enforces same-origin navigation, blocks WebSockets, and does not submit forms.
+- **JavaScript secret scan** (`backend/scanners/web_scan.py`): checks bounded script downloads for leaked keys using `secret_scanner.py` patterns. Page, script, byte and request limits or runtime errors are reported as incomplete coverage rather than a clean scan.
+- **Passive HTTP posture checks**: URL scans record HTTPS use, selected security headers and recognizable authentication/session cookie attributes. Missing headers are hardening observations, not proof of exploitability; cookie values are not included in reports.
 
 ### Tested
 - Sample vibe-coded ZIP with 5 known flaws: all 5 found, safe lines not flagged.
@@ -356,11 +357,20 @@ Open `http://localhost:8443/` and enter a target such as `http://localhost:3000`
 
 ### Known limits
 - The crawler visits at most 10 pages and does not log in.
+- The browser crawl observes forms but never submits them. Supplied credentials enable only the existing profile-specific DVWA/Juice Shop checks; there is no general authenticated crawler.
+- SQL injection and reflected-XSS checks are narrow, target-profile-specific probes, not comprehensive DAST. Stored XSS is skipped because it can persist data.
+- Rate limiting is probed only for DVWA with a conservative request count. Broad authorization/access-control coverage, TLS certificate configuration, and general input-validation checks are not part of the current URL scan.
+- Browser/API observations describe only requests seen on inspected pages; they are not a complete inventory of an application's endpoints.
 - The package check covers npm only.
 - Secret detection is pattern-based, so unusual key formats can be missed.
 
+### Current dynamic-analysis status
+- **Implemented:** passive HTTP posture checks, bounded same-origin Playwright observation, script-secret pattern scanning, and the existing profile-specific Juice Shop/DVWA checks. Results use the shared check-status model; scanner and per-page failures are visible as incomplete/error coverage.
+- **Skipped for safety:** Stored XSS writes and any form submission. The DVWA runner no longer changes the target's configured security level.
+- **Not implemented / unsupported:** general-purpose authenticated crawling, broad TLS assessment, and comprehensive input-validation or rate-limit testing. A check that was not run must not be interpreted as passed.
+
 ### Setup note
-The crawler needs `pip install playwright` and `python -m playwright install chromium`. Without them the backend still starts and skips the crawler.
+The crawler needs `pip install playwright` and `python -m playwright install chromium`. If Playwright or Chromium is unavailable, the browser check is reported as an error/incomplete check rather than a clean result.
 
 ### Next steps
 1. Automated tests for the Semgrep rules.

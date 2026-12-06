@@ -14,7 +14,6 @@ from detector.dynamic.juice_shop_checks import (
     check_juice_shop_cors,
     check_juice_shop_endpoint_errors,
     check_juice_shop_reflected_input,
-    check_juice_shop_security_headers,
     check_juice_shop_search_errors,
     login_juice_shop,
     verify_juice_shop_account,
@@ -54,10 +53,6 @@ def run_juice_shop_checks(
                     (
                         "Reflected input",
                         lambda: check_juice_shop_reflected_input(session, base_url),
-                    ),
-                    (
-                        "Security headers",
-                        lambda: check_juice_shop_security_headers(session, base_url),
                     ),
                     (
                         "Anonymous basket access",

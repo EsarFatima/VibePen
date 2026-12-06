@@ -29,7 +29,7 @@ from detector.dynamic.results import ScanResults, merge_results, run_checks
 from detector.dynamic.run_dynamic_juice_shop import run_juice_shop_checks
 from detector.dynamic.generic_checks import run_generic_checks
 from detector.dynamic.run_dynamic_dvwa import run_dvwa_checks
-from detector.scoring.scorer import build_scan_report
+from detector.scoring.scorer import _redact_report_url, build_scan_report
 from target_detection import detect_target
 import verification
 from scanners.network_scanner import scan_target_network ; from scanners.web_scan import safe_secret_findings
@@ -150,6 +150,45 @@ def _store_scan_report(report: dict[str, Any], user: User | None, session: Sessi
         return report
     record_scan(report, user.id, session)
     return report
+
+
+def _browser_observations(crawled: dict[str, Any]) -> dict[str, Any]:
+  pages = []
+  for page in crawled.get("pages", []):
+    item = {
+      "url": _redact_report_url(page.get("url", "")),
+      "status": page.get("status", "error"),
+    }
+    if page.get("error"):
+      item["detail"] = "This page could not be fully inspected."
+    pages.append(item)
+
+  api_observations = []
+  for observation in crawled.get("api_calls", []):
+    if not isinstance(observation, dict):
+      continue
+    api_observations.append({
+      "method": observation.get("method", "Unknown"),
+      "url": _redact_report_url(observation.get("url", "")),
+      "status": observation.get("status"),
+    })
+
+  return {
+    "pages": pages,
+    "links_inspected": len(crawled.get("links", [])),
+    "forms_inspected": len(crawled.get("forms", [])),
+    "scripts_discovered": len(crawled.get("scripts", [])),
+    "scripts_inspected": crawled.get("scripts_inspected", 0),
+    "api_observations": api_observations,
+    "blocked_requests": crawled.get("blocked_requests", 0),
+    "out_of_scope_requests_blocked": crawled.get(
+      "out_of_scope_requests_blocked", 0
+    ),
+    "resource_limit_reached": crawled.get("resource_limit_reached", False),
+    "link_limit_reached": crawled.get("link_limit_reached", False),
+    "page_limit_reached": crawled.get("page_limit_reached", False),
+    "secret_scan_incomplete": crawled.get("secret_scan_incomplete", False),
+  }
 
 
 def _validated_zip_members(
@@ -446,10 +485,33 @@ def scan(
       "Target-specific checks were skipped because fingerprinting failed.",
     )
 
+  try:
+    raw_http_results = run_generic_checks(target)
+    http_results = (
+      raw_http_results
+      if isinstance(raw_http_results, ScanResults)
+      else run_checks(
+        "HTTP security observations",
+        [("HTTPS, headers, and session cookies", lambda: raw_http_results)],
+      )
+    )
+    scanner_results = merge_results(scanner_results, http_results)
+  except Exception as error:
+    logger.warning(
+      "HTTP security observations failed (error_type=%s).",
+      type(error).__name__,
+    )
+    scanner_results.add_error(
+      "HTTP security observations",
+      "HTTPS, headers, and session cookies",
+      "The HTTP security observations could not complete.",
+    )
+
   if profile is not None:
+    target_results = ScanResults()
     try:
       if profile.kind == "juice_shop":
-        scanner_results, account = run_juice_shop_checks(
+        target_results, account = run_juice_shop_checks(
           target,
           email=os.getenv("JUICE_SHOP_EMAIL"),
           password=os.getenv("JUICE_SHOP_PASSWORD"),
@@ -458,7 +520,7 @@ def scan(
           basket_id=int(os.getenv("JUICE_SHOP_BASKET_ID", "1")),
         )
       elif profile.kind == "dvwa":
-        scanner_results, account = run_dvwa_checks(
+        target_results, account = run_dvwa_checks(
           target,
           username=os.getenv("DVWA_USERNAME"),
           password=os.getenv("DVWA_PASSWORD"),
@@ -467,17 +529,15 @@ def scan(
             "VIBEPEN_ENABLE_INTRUSIVE_TESTS", ""
           ).strip().lower() in {"1", "true", "yes", "on"},
         )
-      elif profile.kind == "generic":
-        scanner_results = run_generic_checks(target)
-      else:
-        scanner_results.add_skipped(
+      elif profile.kind != "generic":
+        target_results.add_skipped(
           "Dynamic analysis",
           "Target-specific checks",
           profile.message or "No target-specific checks are available.",
         )
-      if not isinstance(scanner_results, ScanResults):
-        raw_results = scanner_results
-        scanner_results = run_checks(
+      if not isinstance(target_results, ScanResults):
+        raw_results = target_results
+        target_results = run_checks(
           "Dynamic analysis",
           [("Target-specific checks", lambda: raw_results)],
         )
@@ -486,11 +546,12 @@ def scan(
         "Target scanner failed (error_type=%s).",
         type(error).__name__,
       )
-      scanner_results.add_error(
+      target_results.add_error(
         "Dynamic analysis",
         "Target-specific checks",
         "Target-specific checks could not complete.",
       )
+    scanner_results = merge_results(scanner_results, target_results)
 
   try:
     network_info = scan_target_network(target)
@@ -526,9 +587,18 @@ def scan(
       "The network scanner did not report a completion status.",
     )
 
+  browser_scan_data: dict[str, Any] = {}
+
+  def collect_browser_secrets() -> list[dict[str, Any]]:
+    results = safe_secret_findings(target)
+    crawled = getattr(results, "crawled", None)
+    if isinstance(crawled, dict):
+      browser_scan_data.update(crawled)
+    return results
+
   secret_results = run_checks(
     "Browser secret scan",
-    [("Crawled JavaScript", lambda: safe_secret_findings(target))],
+    [("Crawled JavaScript", collect_browser_secrets)],
   )
   all_results = merge_results(scanner_results, network_results, secret_results)
   findings = list(all_results)
@@ -565,6 +635,8 @@ def scan(
   report["message"] = profile.message if profile is not None else "Target detection failed."
   report["authentication"] = {"checked": account is not None, "account": account}
   report["network_info"] = network_info
+  if browser_scan_data:
+    report["browser_observations"] = _browser_observations(browser_scan_data)
   _store_scan_report(report, user, session)
   return report
 

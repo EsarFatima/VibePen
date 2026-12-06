@@ -34,6 +34,8 @@ def install_fake_browser(monkeypatch, websocket_support=True):
         url = ""
 
         def goto(self, url, **_kwargs):
+            if state.get("fail_navigation"):
+                raise RuntimeError("sensitive browser navigation detail")
             route = FakeRoute(url)
             state["handler"](route)
             state["initial_route"] = route
@@ -51,6 +53,10 @@ def install_fake_browser(monkeypatch, websocket_support=True):
         def evaluate(self, _script):
             if state.get("raise_evaluate"):
                 raise RuntimeError("simulated page extraction failure")
+            if "document.forms" in _script:
+                return state.get("forms", [])
+            if "querySelectorAll" in _script:
+                return state.get("links", [])
             return []
 
     class Context:
@@ -178,11 +184,74 @@ def test_playwright_closes_context_and_browser_after_page_error(monkeypatch):
         lambda *_args, **_kwargs: dns_answers("93.184.216.34"),
     )
 
-    with pytest.raises(RuntimeError, match="page extraction failure"):
-        crawler.crawl("https://example.com/")
+    result = crawler.crawl("https://example.com/")
 
+    assert result["pages"][0]["status"] == "error"
+    assert result["pages"][0]["error"] == "Page content could not be inspected."
+    assert "simulated page extraction failure" not in repr(result)
     assert state["context_closed"] is True
     assert state["browser_closed"] is True
+
+
+def test_playwright_records_navigation_timeout_without_exception_details(monkeypatch):
+    state = install_fake_browser(monkeypatch)
+    state["fail_navigation"] = True
+    monkeypatch.setattr(
+        "outbound_requests.socket.getaddrinfo",
+        lambda *_args, **_kwargs: dns_answers("93.184.216.34"),
+    )
+
+    result = crawler.crawl("https://example.com/")
+
+    assert result["pages"] == [{
+        "url": "https://example.com",
+        "status": "error",
+        "error": "Page navigation could not complete.",
+        "error_type": "RuntimeError",
+    }]
+    assert "sensitive browser navigation detail" not in repr(result)
+    assert state["context_closed"] is True
+    assert state["browser_closed"] is True
+
+
+def test_playwright_records_in_scope_links_and_ignores_external_links(monkeypatch):
+    state = install_fake_browser(monkeypatch)
+    state["links"] = [
+        "https://example.com/docs?token=private",
+        "https://outside.example/private",
+    ]
+    state["forms"] = [
+        {"action": "https://example.com/search", "method": "get", "inputs": ["q:text"]},
+        {"action": "https://outside.example/submit", "method": "post", "inputs": ["x:text"]},
+    ]
+    monkeypatch.setattr(
+        "outbound_requests.socket.getaddrinfo",
+        lambda *_args, **_kwargs: dns_answers("93.184.216.34"),
+    )
+
+    result = crawler.crawl("https://example.com/")
+
+    assert result["links"] == [
+        "https://example.com/docs?token=private",
+    ]
+    assert all("outside.example" not in url for url in result["links"])
+    assert len(result["forms"]) == 1
+    assert len(result["pages"]) == 2
+    assert all(page["status"] == "inspected" for page in result["pages"])
+
+
+def test_playwright_marks_page_limit_as_incomplete_coverage(monkeypatch):
+    state = install_fake_browser(monkeypatch)
+    state["links"] = [f"https://example.com/page-{index}" for index in range(12)]
+    monkeypatch.setattr(
+        "outbound_requests.socket.getaddrinfo",
+        lambda *_args, **_kwargs: dns_answers("93.184.216.34"),
+    )
+
+    result = crawler.crawl("https://example.com/")
+
+    assert len(result["pages"]) == crawler.MAX_PAGES
+    assert result["page_limit_reached"] is True
 
 
 def test_playwright_aborts_request_on_unexpected_validation_error(monkeypatch):

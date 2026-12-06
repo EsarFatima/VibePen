@@ -226,6 +226,7 @@ def test_scan_failure_is_not_returned_as_a_clean_report(api, monkeypatch):
         raise RuntimeError("C:/private/scanner/config.yml")
 
     monkeypatch.setattr(application, "detect_target", fail_with_private_detail)
+    monkeypatch.setattr(application, "run_generic_checks", fail_with_private_detail)
     monkeypatch.setattr(application, "scan_target_network", fail_with_private_detail)
     monkeypatch.setattr(application, "safe_secret_findings", fail_with_private_detail)
 
@@ -244,6 +245,51 @@ def test_scan_failure_is_not_returned_as_a_clean_report(api, monkeypatch):
     assert report["scanner_errors"]
     assert "private" not in response.text
     assert "config.yml" not in response.text
+
+
+def test_generic_http_checks_run_when_target_detection_fails(api, monkeypatch):
+    client, _ = api
+    mock_live_scanners(monkeypatch)
+    generic_check_targets = []
+
+    def fail_detection(_target):
+        raise RuntimeError("fingerprinting unavailable")
+
+    def run_generic_check(target):
+        generic_check_targets.append(target)
+        return [{
+            "type": "insecure_transport",
+            "location": target,
+            "evidence": "The response used HTTP.",
+        }]
+
+    monkeypatch.setattr(application, "detect_target", fail_detection)
+    monkeypatch.setattr(application, "run_generic_checks", run_generic_check)
+
+    response = client.post(
+        "/api/scan",
+        params={"target": "http://localhost:3000"},
+        headers=same_origin_headers(),
+    )
+
+    assert response.status_code == 200
+    report = response.json()
+    assert generic_check_targets == ["http://localhost:3000"]
+    assert any(
+        finding["type"] == "insecure_transport"
+        for finding in report["findings"]
+    )
+    assert any(
+        check["label"] == "HTTPS, headers, and session cookies"
+        and check["status"] == "finding"
+        for check in report["check_results"]
+    )
+    assert any(
+        check["label"] == "Application fingerprinting"
+        and check["status"] == "error"
+        for check in report["check_results"]
+    )
+    assert report["scan_status"] == "partial"
 
 
 def test_scan_marks_mixed_check_results_as_partial(api, monkeypatch):
@@ -299,6 +345,60 @@ def test_scan_marks_mixed_check_results_as_partial(api, monkeypatch):
     assert report["scan_summary"]["checks_completed"] >= 1
     assert report["scan_summary"]["checks_failed"] == 1
     assert any(check["status"] == "error" for check in report["check_results"])
+
+
+def test_scan_report_includes_sanitized_browser_coverage(api, monkeypatch):
+    client, _ = api
+    mock_live_scanners(monkeypatch)
+
+    class BrowserResults(list):
+        crawled = {
+            "pages": [{
+                "url": "https://owned.example.test/account?token=private-value",
+                "status": "error",
+                "error": "private browser detail",
+            }],
+            "links": ["https://owned.example.test/login"],
+            "forms": [{"action": "https://owned.example.test/login"}],
+            "scripts": ["https://owned.example.test/app.js"],
+            "scripts_inspected": 0,
+            "api_calls": [{
+                "method": "GET",
+                "url": "https://owned.example.test/api/me?token=private-value",
+                "status": 500,
+            }],
+            "out_of_scope_requests_blocked": 1,
+        }
+
+    monkeypatch.setattr(
+        application,
+        "safe_secret_findings",
+        lambda _target: BrowserResults([{"error": "incomplete browser scan"}]),
+    )
+
+    response = client.post(
+        "/api/scan",
+        params={"target": "http://localhost:3000"},
+        headers=same_origin_headers(),
+    )
+
+    assert response.status_code == 200
+    report = response.json()
+    observations = report["browser_observations"]
+    assert observations["pages"] == [{
+        "url": "https://owned.example.test/account",
+        "status": "error",
+        "detail": "This page could not be fully inspected.",
+    }]
+    assert observations["api_observations"] == [{
+        "method": "GET",
+        "url": "https://owned.example.test/api/me",
+        "status": 500,
+    }]
+    assert observations["out_of_scope_requests_blocked"] == 1
+    assert report["scan_status"] == "partial"
+    assert "private-value" not in response.text
+    assert "private browser detail" not in response.text
 
 
 def add_verified_domain(

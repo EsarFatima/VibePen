@@ -1,6 +1,6 @@
 import ipaddress
 import sys
-from urllib.parse import urldefrag, urlparse
+from urllib.parse import urldefrag
 
 from outbound_requests import (
     UnsafeTargetError,
@@ -17,6 +17,11 @@ except ImportError:
 
 MAX_PAGES = 10
 PAGE_TIMEOUT_MS = 15000
+MAX_PAGE_REQUESTS = 300
+MAX_LINKS = 200
+MAX_FORMS = 100
+MAX_SCRIPTS = 100
+MAX_API_CALLS = 200
 
 
 def clean(url):
@@ -61,9 +66,17 @@ def crawl(start_url, max_pages=MAX_PAGES):
     result = {
         "pages": [],
         "forms": [],
+        "links": set(),
         "scripts": set(),
         "api_calls": set(),
+        "requests_inspected": 0,
+        "blocked_requests": 0,
+        "out_of_scope_requests_blocked": 0,
+        "resource_limit_reached": False,
+        "link_limit_reached": False,
+        "page_limit_reached": False,
     }
+    form_signatures = set()
 
     with sync_playwright() as p:
         browser = None
@@ -95,9 +108,15 @@ def crawl(start_url, max_pages=MAX_PAGES):
                 request = route.request
 
                 try:
+                    if result["requests_inspected"] >= MAX_PAGE_REQUESTS:
+                        result["resource_limit_reached"] = True
+                        _abort_route(route)
+                        return
+                    result["requests_inspected"] += 1
                     request_origin = url_origin(request.url)
 
                     if request_origin != site:
+                        result["out_of_scope_requests_blocked"] += 1
                         route.abort()
                         return
 
@@ -106,6 +125,7 @@ def crawl(start_url, max_pages=MAX_PAGES):
 
                 except Exception:
                     # Unexpected validation or routing errors must fail closed.
+                    result["blocked_requests"] += 1
                     _abort_route(route)
 
             context.route("**/*", stay_on_site)
@@ -136,11 +156,17 @@ def crawl(start_url, max_pages=MAX_PAGES):
                 request = response.request
 
                 if request.resource_type == "script":
-                    result["scripts"].add(response.url)
+                    if len(result["scripts"]) < MAX_SCRIPTS:
+                        result["scripts"].add(response.url)
+                    else:
+                        result["resource_limit_reached"] = True
                 elif request.resource_type in ("fetch", "xhr"):
-                    result["api_calls"].add(
-                        f"{request.method} {response.url} -> {response.status}"
-                    )
+                    if len(result["api_calls"]) < MAX_API_CALLS:
+                        result["api_calls"].add(
+                            (request.method, response.url, response.status)
+                        )
+                    else:
+                        result["resource_limit_reached"] = True
 
             page.on("response", on_response)
 
@@ -161,7 +187,12 @@ def crawl(start_url, max_pages=MAX_PAGES):
                     page.wait_for_timeout(1500)
                 except Exception as error:
                     result["pages"].append(
-                        {"url": url, "error": "skipped: " + str(error)[:60]}
+                        {
+                            "url": url,
+                            "status": "error",
+                            "error": "Page navigation could not complete.",
+                            "error_type": type(error).__name__,
+                        }
                     )
                     continue
 
@@ -174,43 +205,81 @@ def crawl(start_url, max_pages=MAX_PAGES):
                     result["pages"].append(
                         {
                             "url": url,
-                            "error": "skipped: redirected to another website",
+                            "status": "error",
+                            "error": "Navigation was redirected outside the allowed origin.",
                         }
                     )
                     continue
 
-                result["pages"].append(
-                    {"url": url, "title": page.title()}
-                )
-
-                forms = page.evaluate(
-                    """() => [...document.forms].map(f => ({
+                try:
+                    title = page.title()
+                    forms = page.evaluate(
+                        f"""() => [...document.forms].slice(0, {MAX_FORMS}).map(f => ({{
                         action: f.action,
                         method: f.method,
-                        inputs: [...f.elements]
+                        inputs: [...f.elements].slice(0, 50)
                             .filter(e => e.name)
                             .map(e => e.name + ':' + e.type)
-                    }))"""
-                )
+                        }}))"""
+                    )
+
+                    links = page.evaluate(
+                        f"""() => [...document.querySelectorAll('a[href]')]
+                            .slice(0, {MAX_LINKS})
+                            .map(a => a.href)"""
+                    )
+                except Exception as error:
+                    result["pages"].append({
+                        "url": url,
+                        "status": "error",
+                        "error": "Page content could not be inspected.",
+                        "error_type": type(error).__name__,
+                    })
+                    continue
+
+                result["pages"].append({
+                    "url": url,
+                    "title": title,
+                    "status": "inspected",
+                })
 
                 for form in forms:
+                    if len(result["forms"]) >= MAX_FORMS:
+                        result["resource_limit_reached"] = True
+                        break
+                    try:
+                        if url_origin(form.get("action", url)) != site:
+                            continue
+                    except UnsafeTargetError:
+                        continue
+                    signature = (
+                        form.get("action", ""),
+                        form.get("method", ""),
+                        tuple(form.get("inputs", [])),
+                    )
+                    if signature in form_signatures:
+                        continue
+                    form_signatures.add(signature)
                     form["page"] = url
                     result["forms"].append(form)
 
-                links = page.evaluate(
-                    "() => [...document.querySelectorAll('a[href]')].map(a => a.href)"
-                )
-
                 for link in links:
-                    parsed = urlparse(link)
                     link = clean(link)
-
-                    if parsed.scheme in ("http", "https"):
-                        try:
-                            if url_origin(link) == site and link not in visited:
-                                to_visit.append(link)
-                        except UnsafeTargetError:
+                    try:
+                        if url_origin(link) != site:
                             continue
+                    except UnsafeTargetError:
+                        continue
+
+                    if link not in visited and link not in to_visit:
+                        if len(result["links"]) >= MAX_LINKS:
+                            result["link_limit_reached"] = True
+                        else:
+                            result["links"].add(link)
+                            to_visit.append(link)
+
+            if to_visit and len(visited) >= max_pages:
+                result["page_limit_reached"] = True
 
         finally:
             # Close both resources even if page creation or extraction fails.
@@ -221,8 +290,12 @@ def crawl(start_url, max_pages=MAX_PAGES):
                 if browser is not None:
                     browser.close()
 
+    result["links"] = sorted(result["links"])
     result["scripts"] = sorted(result["scripts"])
-    result["api_calls"] = sorted(result["api_calls"])
+    result["api_calls"] = [
+        {"method": method, "url": url, "status": status}
+        for method, url, status in sorted(result["api_calls"])
+    ]
     return result
 
 

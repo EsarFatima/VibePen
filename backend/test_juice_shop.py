@@ -8,7 +8,6 @@ class JuiceShopRunnerTests(unittest.TestCase):
     @patch.object(runner, "check_juice_shop_endpoint_errors", return_value=[])
     @patch.object(runner, "check_juice_shop_anonymous_admin_access", return_value=[])
     @patch.object(runner, "check_juice_shop_anonymous_basket_access", return_value=[])
-    @patch.object(runner, "check_juice_shop_security_headers", return_value=[])
     @patch.object(runner, "check_juice_shop_reflected_input", return_value=[])
     @patch.object(runner, "check_juice_shop_search_errors", return_value=[])
     @patch.object(runner, "check_juice_shop_cors", return_value=[])
@@ -17,7 +16,7 @@ class JuiceShopRunnerTests(unittest.TestCase):
         check_cors,
         check_search_errors,
         check_reflected_input,
-        check_security_headers,
+
         check_anonymous_basket,
         check_anonymous_admin,
         check_endpoint_errors,
@@ -39,7 +38,6 @@ class JuiceShopRunnerTests(unittest.TestCase):
     @patch.object(runner, "login_juice_shop")
     @patch.object(runner, "check_juice_shop_anonymous_admin_access", return_value=[])
     @patch.object(runner, "check_juice_shop_anonymous_basket_access", return_value=[])
-    @patch.object(runner, "check_juice_shop_security_headers", return_value=[])
     @patch.object(runner, "check_juice_shop_reflected_input", return_value=[])
     @patch.object(runner, "check_juice_shop_search_errors", return_value=[])
     @patch.object(runner, "check_juice_shop_cors", return_value=[])
@@ -48,7 +46,7 @@ class JuiceShopRunnerTests(unittest.TestCase):
         check_cors,
         check_search_errors,
         check_reflected_input,
-        check_security_headers,
+
         check_anonymous_basket,
         check_anonymous_admin,
         login,

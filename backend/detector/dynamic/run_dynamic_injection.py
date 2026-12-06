@@ -1,17 +1,19 @@
 ﻿import os
+import logging
 
 from detector.dynamic.auth_session import (
     login_dvwa,
-    set_dvwa_security,
     get_dvwa_security_level,
 )
 from detector.dynamic.injection_checks import (
     check_sql_injection_error_based,
     check_sql_injection_boolean,
 )
-from detector.dynamic.xss_checks import check_reflected_xss, check_stored_xss
+from detector.dynamic.xss_checks import check_reflected_xss
 from detector.dynamic.error_handling_checks import check_verbose_error_handling
-from detector.dynamic.results import ScanResults, run_checks
+from detector.dynamic.results import ScanResults, merge_results, run_checks
+
+logger = logging.getLogger(__name__)
 
 
 def run_injection_checks(
@@ -32,7 +34,7 @@ def run_injection_checks(
             "Configure DVWA_USERNAME and DVWA_PASSWORD before running injection checks.",
         )
         for check in (
-            "Security-level setup",
+            "Current security level",
             "SQL injection checks",
             "Reflected XSS",
             "Verbose error handling",
@@ -40,12 +42,17 @@ def run_injection_checks(
             results.add_skipped(
                 "DVWA",
                 check,
-                "Authenticated checks were skipped because credentials are unavailable.",
+                (
+                    "The current security level was not read; the scanner does not "
+                    "change target configuration."
+                    if check == "Current security level"
+                    else "Authenticated checks were skipped because credentials are unavailable."
+                ),
             )
         results.add_skipped(
             "DVWA",
             "Stored XSS",
-            "Authentication is required; stored XSS may leave persistent test data.",
+            "Stored XSS was skipped because it can leave persistent test data.",
         )
         return results
 
@@ -72,31 +79,20 @@ def run_injection_checks(
         return results
 
     try:
+        results = ScanResults()
         try:
-            set_dvwa_security(session, base_url, security_level)
             actual_level = get_dvwa_security_level(session, base_url)
-            if actual_level != security_level:
-                raise RuntimeError("The requested DVWA security level was not confirmed.")
         except Exception as error:
-            results = ScanResults()
+            logger.warning(
+                "DVWA security level could not be read (error_type=%s).",
+                type(error).__name__,
+            )
+            actual_level = None
             results.add_error(
                 "DVWA",
-                "Security-level setup",
-                "The requested DVWA security level could not be confirmed.",
+                "Current security level",
+                "The current DVWA security level could not be read; scan checks still ran without changing it.",
             )
-            for check in (
-                "SQL error handling",
-                "SQL response behavior",
-                "Reflected XSS",
-                "Verbose error handling",
-                "Stored XSS",
-            ):
-                results.add_skipped(
-                    "DVWA",
-                    check,
-                    "Authenticated checks were skipped because security-level setup failed.",
-                )
-            return results
 
         sqli_url = f"{base_url}/vulnerabilities/sqli/"
         sqli_extra = {"Submit": "Submit"}
@@ -126,31 +122,23 @@ def run_injection_checks(
                 ),
             ),
         ]
-        results = run_checks("DVWA", checks)
-        if include_intrusive_checks:
-            stored = run_checks(
-                "DVWA",
-                [
-                    (
-                        "Stored XSS",
-                        lambda: check_stored_xss(
-                            session,
-                            f"{base_url}/vulnerabilities/xss_s/",
-                            "txtName",
-                            "mtxMessage",
-                        ),
-                    ),
-                ],
-            )
-            results.check_results.extend(stored.check_results)
-            results.scanner_errors.extend(stored.scanner_errors)
-            results.extend(stored)
-        else:
+        injection_results = run_checks("DVWA", checks)
+        results = merge_results(results, injection_results)
+        if actual_level is not None and actual_level != security_level:
             results.add_skipped(
                 "DVWA",
-                "Stored XSS",
-                "Stored XSS may leave persistent test data; explicit opt-in is required.",
+                "Requested security level",
+                "DVWA was left at its current security level; the scanner does not change target configuration.",
             )
+        results.add_skipped(
+            "DVWA",
+            "Stored XSS",
+            (
+                "Stored XSS was not run because it submits persistent test data."
+                if include_intrusive_checks
+                else "Stored XSS was skipped because it submits persistent test data."
+            ),
+        )
         return results
     finally:
         session.close()

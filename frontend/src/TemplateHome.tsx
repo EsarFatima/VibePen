@@ -27,6 +27,22 @@ interface ScanCheckResult {
 interface ScanError {
   scanner: string; check: string; message: string
 }
+interface BrowserPageObservation { url: string; status: string; detail?: string }
+interface BrowserApiObservation { method: string; url: string; status?: number }
+interface BrowserObservations {
+  pages: BrowserPageObservation[]
+  links_inspected: number
+  forms_inspected: number
+  scripts_discovered: number
+  scripts_inspected: number
+  api_observations: BrowserApiObservation[]
+  blocked_requests: number
+  out_of_scope_requests_blocked: number
+  resource_limit_reached: boolean
+  link_limit_reached: boolean
+  page_limit_reached: boolean
+  secret_scan_incomplete: boolean
+}
 export interface ScanReport {
   id?: string
   target: string
@@ -38,6 +54,7 @@ export interface ScanReport {
   findings: ScanReportFinding[]
   check_results?: ScanCheckResult[]
   scanner_errors?: ScanError[]
+  browser_observations?: BrowserObservations
   scan_summary?: {
     checks_attempted: number
     checks_completed: number
@@ -296,7 +313,7 @@ function DownloadMenu({ report }: { report: ScanReport }) {
   </select>
 }
 
-function ReportView({ report, findingStates, onFindingState }: { report: ScanReport; findingStates?: Record<string, FindingState>; onFindingState?: (id: string, state: FindingState) => void }) {
+export function ReportView({ report, findingStates, onFindingState }: { report: ScanReport; findingStates?: Record<string, FindingState>; onFindingState?: (id: string, state: FindingState) => void }) {
   const mapped = mapReport(report)
   const isZipScan = report.scan_type === 'ZIP'
   const [expanded, setExpanded] = useState<string[]>([])
@@ -339,6 +356,7 @@ function ReportView({ report, findingStates, onFindingState }: { report: ScanRep
       </div>
     </section>
     {report.network_info && <section className="template-network"><div><div className="template-section-label">HOST DISCOVERY</div><h2>Host and port discovery</h2><p>{report.network_info.scanner ?? 'Network scanner'}</p></div><strong>{report.network_info.ip_address ?? 'IP unresolved'}</strong><div className="template-network-stats"><span><b>Host</b>{report.network_info.hostname ?? 'Unknown'}</span><span><b>Scope</b>{report.network_info.is_local ? 'Local sandbox' : 'External host'}</span><span><b>Open ports</b>{report.network_info.open_ports?.length ?? 0}</span></div></section>}
+    {!isZipScan && report.browser_observations && <section className="template-original-section template-browser-observations"><div className="template-section-label">BROWSER INSPECTION</div><h2>Inspected pages and resources</h2><p>{report.browser_observations.pages.filter(page => page.status === 'inspected').length} of {report.browser_observations.pages.length} pages inspected · {report.browser_observations.links_inspected} in-scope links · {report.browser_observations.forms_inspected} forms · {report.browser_observations.scripts_inspected} of {report.browser_observations.scripts_discovered} scripts inspected · {report.browser_observations.api_observations.length} API observations</p>{report.browser_observations.out_of_scope_requests_blocked > 0 && <p role="status">{report.browser_observations.out_of_scope_requests_blocked} out-of-scope requests were blocked.</p>}{report.browser_observations.pages.map((page, index) => <div className={page.status === 'error' ? 'template-skipped-row' : 'template-check-detail'} key={`${page.url}-${index}`}><strong>{page.status === 'inspected' ? 'Inspected' : 'Incomplete'}</strong><span>{page.url}{page.detail ? ` · ${page.detail}` : ''}</span></div>)}{report.browser_observations.api_observations.map((observation, index) => <div className="template-check-detail" key={`${observation.method}-${observation.url}-${index}`}><strong>{observation.method} · HTTP {observation.status ?? 'unknown'}</strong><span>{observation.url}</span></div>)}{(report.browser_observations.resource_limit_reached || report.browser_observations.link_limit_reached || report.browser_observations.page_limit_reached || report.browser_observations.secret_scan_incomplete) && <p role="alert">Browser inspection reached a limit or left pages/scripts unchecked; see check failures for coverage details.</p>}</section>}
     {!isZipScan && <section className="template-coverage template-coverage-card"><div className="template-section-label">SECURITY CHECK COVERAGE</div><h2>Security check coverage</h2><p>Only checks reported by scanners are shown; this is not comprehensive security coverage.</p>{checks.length ? <><div className="template-check-bar">{sortedChecks.map(check => <button key={check.id} className={check.status} title={check.label} aria-label={`Open ${check.label}`} onClick={() => setExpandedChecks(current => current.includes(check.id) ? current.filter(id => id !== check.id) : [...current, check.id])} />)}</div><div className="template-check-legend">{(['error', 'finding', 'passed', 'skipped', 'na'] as CheckStatus[]).map(name => <span key={name}><i className={name} /><label>{name} <b>{checks.filter(check => check.status === name).length}</b></label></span>)}</div>{expandedChecks.map(id => { const check = checks.find(item => item.id === id); return check && <div className="template-check-detail" key={id}><strong>{check.label} · {check.status}</strong><span>{check.detail}</span></div> })}</> : <p role="status">Per-check coverage is unavailable for this report.</p>}</section>}
     {report.scanner_errors?.length ? <section className="template-original-section template-scanner-errors" role="alert"><h2>Scanner errors</h2>{report.scanner_errors.map((error, index) => <div className="template-skipped-row" key={`${error.scanner}-${error.check}-${index}`}><strong>{error.scanner}: {error.check}</strong><span>{error.message}</span></div>)}</section> : null}
     <section className="template-original-section"><h2>⚑ Security findings ({findings.length})</h2><div className="template-original-list">{findings.length === 0 ? <p>{emptyFindingsMessage}</p> : sortedFindings.map(finding => { const open = expanded.includes(finding.id); return <div key={finding.id}><button className="template-original-row" aria-expanded={open} onClick={() => toggle(finding.id)}><span className={open ? 'is-expanded' : ''}>›</span><strong>{finding.label}</strong>{finding.state && finding.state !== 'open' && <em className="finding-state">{finding.state.replace('_', ' ')}</em>}<i className={finding.severity} /></button>{open && <div className="template-finding-detail"><p>{finding.summary}</p><small>EVIDENCE</small><pre>{finding.evidence}</pre><small>RECOMMENDED ACTION</small><p>{finding.recommendation}</p><footer>{finding.source && <span>SCANNER <code>{finding.source}</code></span>}<span>LOCATION <code>{finding.location}</code></span><span>CONFIDENCE <code>{finding.confidence}%</code></span></footer><div className="finding-actions"><button onClick={() => onFindingState?.(finding.id, 'false_positive')}>Mark false positive</button><button onClick={() => onFindingState?.(finding.id, 'resolved')}>Mark resolved</button></div></div>}</div> })}</div></section>
