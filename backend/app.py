@@ -1,141 +1,571 @@
+import logging
+import lzma
 import os
+import stat
+import struct
+import zlib
+import uuid
+import zipfile
+import shutil
+import tempfile
+from pathlib import PurePosixPath, PureWindowsPath
+from typing import Any
+from urllib.parse import urlsplit
 
-
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import HTMLResponse
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 
+import auth
+import db
+import domain_service
+from auth import current_user, optional_user
+from db import User, get_db
+from request_security import _origin_key, require_same_origin
+from scan_history import delete_scan, get_all_scan_history, get_scan, get_scan_history, record_scan
+from detector.dynamic.results import ScanResults, merge_results, run_checks
 from detector.dynamic.run_dynamic_juice_shop import run_juice_shop_checks
 from detector.dynamic.generic_checks import run_generic_checks
 from detector.dynamic.run_dynamic_dvwa import run_dvwa_checks
 from detector.scoring.scorer import build_scan_report
-from scan_history import delete_scan, get_all_scan_history, get_scan, get_scan_history, record_scan
 from target_detection import detect_target
 import verification
 from scanners.network_scanner import scan_target_network ; from scanners.web_scan import safe_secret_findings
 
 
 app = FastAPI(title="VibePen Security Dashboard")
-
-import db, auth
-import domain_service
-from fastapi import Depends
-from sqlalchemy.orm import Session
-from auth import current_user, optional_user
-from db import User, get_db
+logger = logging.getLogger(__name__)
 db.Base.metadata.create_all(db.engine)
 app.include_router(auth.router)
 
-from fastapi import UploadFile, File
-import zipfile
-import shutil
-import tempfile
+MIB = 1024 * 1024
+MAX_COMPRESSED_UPLOAD_BYTES = int(os.getenv("VIBEPEN_MAX_COMPRESSED_UPLOAD_BYTES", str(128 * MIB)))
+MAX_MULTIPART_OVERHEAD_BYTES = int(os.getenv("VIBEPEN_MAX_MULTIPART_OVERHEAD_BYTES", str(2 * MIB)))
+MAX_REQUEST_BODY_BYTES = MAX_COMPRESSED_UPLOAD_BYTES + MAX_MULTIPART_OVERHEAD_BYTES
+MAX_ZIP_ENTRIES = int(os.getenv("VIBEPEN_MAX_ZIP_ENTRIES", "30_000"))
+MAX_EXTRACTED_FILES = int(os.getenv("VIBEPEN_MAX_EXTRACTED_FILES", "25_000"))
+MAX_UNCOMPRESSED_FILE_BYTES = int(os.getenv("VIBEPEN_MAX_UNCOMPRESSED_FILE_BYTES", str(128 * MIB)))
+MAX_TOTAL_UNCOMPRESSED_BYTES = int(os.getenv("VIBEPEN_MAX_TOTAL_UNCOMPRESSED_BYTES", str(1024 * MIB)))
+MAX_ZIP_EXPANSION_RATIO = float(os.getenv("VIBEPEN_MAX_ZIP_EXPANSION_RATIO", "1000"))
+UPLOAD_COPY_CHUNK_BYTES = 64 * 1024
+
+
+class _InvalidZipArchive(Exception):
+    pass
+
+
+class _UploadLimitExceeded(Exception):
+    pass
+
+
+def _max_upload_request_body_bytes() -> int:
+    return MAX_COMPRESSED_UPLOAD_BYTES + MAX_MULTIPART_OVERHEAD_BYTES
+
+
+class UploadRequestSizeLimitMiddleware:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if (
+            scope["type"] != "http"
+            or scope.get("method") != "POST"
+            or scope.get("path") != "/api/scan/upload"
+        ):
+            await self.app(scope, receive, send)
+            return
+
+        max_request_bytes = _max_upload_request_body_bytes()
+        headers = dict(scope.get("headers", []))
+        content_length = headers.get(b"content-length")
+        if content_length:
+            try:
+                declared_size = int(content_length)
+            except ValueError:
+                declared_size = 0
+            if declared_size > max_request_bytes:
+                await self._send_too_large(send)
+                return
+
+        received_size = 0
+        exceeded = False
+        response_replaced = False
+
+        async def limited_receive():
+            nonlocal received_size, exceeded
+            message = await receive()
+            if message["type"] == "http.request":
+                chunk_size = len(message.get("body", b""))
+                if received_size + chunk_size > max_request_bytes:
+                    exceeded = True
+                    return {"type": "http.request", "body": b"", "more_body": False}
+                received_size += chunk_size
+            return message
+
+        async def limited_send(message):
+            nonlocal response_replaced
+            if message["type"] == "http.response.start" and exceeded:
+                response_replaced = True
+                await self._send_too_large(send)
+                return
+            if not response_replaced:
+                await send(message)
+
+        try:
+            await self.app(scope, limited_receive, limited_send)
+        except Exception:
+            if exceeded and not response_replaced:
+                await self._send_too_large(send)
+                return
+            raise
+
+    @staticmethod
+    async def _send_too_large(send):
+        body = b'{"detail":"Upload request exceeds the configured size limit."}'
+        await send({
+            "type": "http.response.start",
+            "status": 413,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode("ascii")),
+            ],
+        })
+        await send({"type": "http.response.body", "body": body})
+
+
+app.add_middleware(UploadRequestSizeLimitMiddleware)
+
+
+@app.exception_handler(SQLAlchemyError)
+async def database_error_handler(_request: Request, _exc: SQLAlchemyError) -> JSONResponse:
+    logger.error("A database operation failed.")
+    return JSONResponse(status_code=503, content={"detail": "Database operation failed."})
+
+
+def _store_scan_report(report: dict[str, Any], user: User | None, session: Session) -> dict[str, Any]:
+    if user is None:
+        report["id"] = str(report.get("id") or uuid.uuid4().hex)
+        return report
+    record_scan(report, user.id, session)
+    return report
+
+
+def _validated_zip_members(
+    zip_ref: zipfile.ZipFile,
+) -> list[tuple[zipfile.ZipInfo, tuple[str, ...]]]:
+    members = zip_ref.infolist()
+    if len(members) > MAX_ZIP_ENTRIES:
+        raise _UploadLimitExceeded("ZIP contains too many archive entries.")
+
+    total_size = 0
+    file_count = 0
+    validated: list[tuple[zipfile.ZipInfo, tuple[str, ...]]] = []
+    seen_paths: set[tuple[str, ...]] = set()
+    paths_with_descendants: set[tuple[str, ...]] = set()
+    file_paths: set[tuple[str, ...]] = set()
+    supported_compression = {
+        zipfile.ZIP_STORED,
+        zipfile.ZIP_DEFLATED,
+        zipfile.ZIP_BZIP2,
+        zipfile.ZIP_LZMA,
+    }
+    reserved_device_names = {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{number}" for number in range(1, 10)),
+        *(f"LPT{number}" for number in range(1, 10)),
+    }
+
+    for member in members:
+        if not member.is_dir():
+            file_count += 1
+            if file_count > MAX_EXTRACTED_FILES:
+                raise _UploadLimitExceeded("ZIP contains too many files.")
+            if member.file_size > MAX_UNCOMPRESSED_FILE_BYTES:
+                raise _UploadLimitExceeded("A ZIP file exceeds the configured extracted-file size limit.")
+            expansion_ratio = member.file_size / max(1, member.compress_size)
+            if expansion_ratio > MAX_ZIP_EXPANSION_RATIO:
+                raise _UploadLimitExceeded("ZIP exceeds the configured expansion-ratio limit.")
+        total_size += member.file_size
+        if total_size > MAX_TOTAL_UNCOMPRESSED_BYTES:
+            raise _UploadLimitExceeded("ZIP exceeds the configured total extracted size limit.")
+        if member.flag_bits & 0x1 or member.compress_type not in supported_compression:
+            raise _InvalidZipArchive
+
+        unix_mode = member.external_attr >> 16
+        if stat.S_ISLNK(unix_mode):
+            raise _InvalidZipArchive
+
+        raw_name = getattr(member, "orig_filename", member.filename)
+        if not raw_name or "\x00" in raw_name:
+            raise _InvalidZipArchive
+        normalized_name = raw_name.replace("\\", "/")
+        posix_path = PurePosixPath(normalized_name)
+        windows_path = PureWindowsPath(raw_name)
+        if (
+            posix_path.is_absolute()
+            or windows_path.is_absolute()
+            or windows_path.drive
+            or ":" in normalized_name
+            or ".." in posix_path.parts
+        ):
+            raise _InvalidZipArchive
+
+        parts = posix_path.parts
+        if not parts:
+            raise _InvalidZipArchive
+        for part in parts:
+            if (
+                part.endswith((" ", "."))
+                or any(character in part for character in '<>:"|?*')
+                or part.split(".", maxsplit=1)[0].rstrip(" .").upper() in reserved_device_names
+            ):
+                raise _InvalidZipArchive
+
+        path_key = tuple(part.casefold() for part in parts)
+        if path_key in seen_paths:
+            raise _InvalidZipArchive
+        if any(path_key[:depth] in file_paths for depth in range(1, len(path_key))):
+            raise _InvalidZipArchive
+        if not member.is_dir() and path_key in paths_with_descendants:
+            raise _InvalidZipArchive
+        if member.is_dir() and member.file_size:
+            raise _InvalidZipArchive
+
+        seen_paths.add(path_key)
+        for depth in range(1, len(path_key)):
+            paths_with_descendants.add(path_key[:depth])
+        if not member.is_dir():
+            file_paths.add(path_key)
+        validated.append((member, parts))
+
+    return validated
+
+
+def _extract_validated_zip(
+    zip_ref: zipfile.ZipFile,
+    members: list[tuple[zipfile.ZipInfo, tuple[str, ...]]],
+    extract_root: str,
+) -> None:
+    total_written = 0
+    for member, parts in members:
+        destination = os.path.abspath(os.path.join(extract_root, *parts))
+        try:
+            if os.path.normcase(os.path.commonpath([extract_root, destination])) != os.path.normcase(extract_root):
+                raise _InvalidZipArchive
+        except ValueError as exc:
+            raise _InvalidZipArchive from exc
+
+        if member.is_dir():
+            os.makedirs(destination, exist_ok=True)
+            continue
+
+        os.makedirs(os.path.dirname(destination), exist_ok=True)
+        file_written = 0
+        try:
+            source = zip_ref.open(member, "r")
+        except (RuntimeError, NotImplementedError, EOFError, zipfile.BadZipFile) as exc:
+            raise _InvalidZipArchive from exc
+
+        with source, open(destination, "wb") as output:
+            while True:
+                try:
+                    chunk = source.read(UPLOAD_COPY_CHUNK_BYTES)
+                except (OSError, RuntimeError, NotImplementedError, EOFError, zlib.error, lzma.LZMAError, zipfile.BadZipFile) as exc:
+                    raise _InvalidZipArchive from exc
+                if not chunk:
+                    break
+
+                file_written += len(chunk)
+                total_written += len(chunk)
+                if (
+                    file_written > MAX_UNCOMPRESSED_FILE_BYTES
+                    or total_written > MAX_TOTAL_UNCOMPRESSED_BYTES
+                ):
+                    raise _UploadLimitExceeded("ZIP exceeds the configured extracted size limits.")
+                output.write(chunk)
+
 
 @app.post("/api/scan/upload")
-def scan_uploaded_code(file: UploadFile = File(...)) -> dict:
+def scan_uploaded_code(
+    file: UploadFile = File(...),
+    user: User | None = Depends(optional_user),
+    session: Session = Depends(get_db),
+    _origin_check: None = Depends(require_same_origin),
+) -> dict:
     """Accepts a source code .zip, extracts it safely, and scans it with Semgrep."""
-    filename = os.path.basename(file.filename or "")
+    filename = os.path.basename((file.filename or "").replace("\\", "/"))
     if not filename.lower().endswith(".zip"):
-        return {"error": "Invalid format. Please upload a project .zip archive."}
+        raise HTTPException(status_code=400, detail="Only .zip files are accepted.")
 
     temp_dir = tempfile.mkdtemp()
     zip_path = os.path.join(temp_dir, filename)
 
     try:
         with open(zip_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
+            uploaded_size = 0
+            while True:
+                chunk = file.file.read(UPLOAD_COPY_CHUNK_BYTES)
+                if not chunk:
+                    break
+                uploaded_size += len(chunk)
+                if uploaded_size > MAX_COMPRESSED_UPLOAD_BYTES:
+                    raise _UploadLimitExceeded(
+                        f"ZIP file exceeds the {MAX_COMPRESSED_UPLOAD_BYTES // MIB} MiB compressed upload limit."
+                    )
+                buffer.write(chunk)
 
         extract_dir = os.path.join(temp_dir, "extracted_source")
         os.makedirs(extract_dir, exist_ok=True)
         extract_root = os.path.abspath(extract_dir)
 
-        with zipfile.ZipFile(zip_path, "r") as zip_ref:
-            # First check EVERY file inside the zip. Nothing is extracted yet.
-            total_size = 0
-            for member in zip_ref.infolist():
-                member_path = os.path.abspath(os.path.join(extract_root, member.filename))
-                if os.path.commonpath([extract_root, member_path]) != extract_root:
-                    raise ValueError("Archive contains an unsafe path.")
-                total_size += member.file_size
-            if total_size > 100 * 1024 * 1024:
-                raise ValueError("Archive is too large (limit is 100 MB after unzipping).")
+        try:
+            with zipfile.ZipFile(zip_path, "r") as zip_ref:
+                validated_members = _validated_zip_members(zip_ref)
+                _extract_validated_zip(zip_ref, validated_members, extract_root)
+        except _InvalidZipArchive:
+            raise
+        except (
+            zipfile.BadZipFile,
+            zipfile.LargeZipFile,
+            EOFError,
+            struct.error,
+            zlib.error,
+            lzma.LZMAError,
+            RuntimeError,
+            NotImplementedError,
+        ) as exc:
+            raise _InvalidZipArchive from exc
 
-            # Only now is it safe to extract.
-            zip_ref.extractall(extract_dir)
+        from detector.static_analyzer import analyze_directory_with_summary ; from detector.package_checker import check_packages
 
-        from detector.static_analyzer import analyze_directory ; from detector.package_checker import check_packages
-
-        findings = analyze_directory(extract_dir) + check_packages(extract_dir)
+        static_findings, analysis_summary = analyze_directory_with_summary(extract_dir)
+        raw_package_results = check_packages(extract_dir)
+        package_results = (
+            raw_package_results
+            if isinstance(raw_package_results, ScanResults)
+            else run_checks(
+                "Package dependency scan",
+                [("npm package dependencies", lambda: raw_package_results)],
+            )
+        )
+        findings = static_findings + list(package_results)
 
         errors = [f for f in findings if "error" in f]
         if errors:
-            return {"error": errors[0]["error"]}
+            logger.error("ZIP scanner returned an error: %s", errors[0]["error"])
+            raise HTTPException(status_code=500, detail="Upload scan failed.")
 
         # Use the team's shared scoring, so uploads get the same report format as live scans
         report = build_scan_report(filename, findings)
         report["target_type"] = "Source Code Archive"
         report["scan_type"] = "ZIP"
-        report["status"] = "Success"
-
-        try:
-            entry = record_scan(report)
-            report["id"] = entry["id"]
-        except Exception:
-            pass
-
+        completed_checks = sum(
+            check["status"] in {"passed", "finding"}
+            for check in package_results.check_results
+        )
+        failed_checks = sum(
+            check["status"] == "error" for check in package_results.check_results
+        )
+        skipped_checks = sum(
+            check["status"] == "skipped" for check in package_results.check_results
+        )
+        if failed_checks and not completed_checks:
+            report["scan_status"] = "failed"
+        elif failed_checks or skipped_checks:
+            report["scan_status"] = "partial"
+        else:
+            report["scan_status"] = "complete"
+        report["scan_summary"] = {
+            "checks_attempted": completed_checks + failed_checks,
+            "checks_completed": completed_checks,
+            "checks_failed": failed_checks,
+            "checks_skipped": skipped_checks,
+        }
+        report["status"] = {
+            "complete": "Success",
+            "partial": "Partial",
+            "failed": "Failed",
+        }[report["scan_status"]]
+        report["check_results"] = package_results.check_results
+        report["scanner_errors"] = package_results.scanner_errors
+        report["analysis_summary"] = analysis_summary
+        _store_scan_report(report, user, session)
         return report
 
-    except Exception as e:
-        return {"error": f"Upload scan failed: {str(e)}"}
+    except SQLAlchemyError:
+        session.rollback()
+        raise
+    except HTTPException:
+        raise
+    except _UploadLimitExceeded as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
+    except _InvalidZipArchive as exc:
+        raise HTTPException(status_code=400, detail="Invalid or unsupported ZIP archive.") from exc
+    except Exception as exc:
+        logger.exception("ZIP upload scan failed.")
+        raise HTTPException(status_code=500, detail="Upload scan failed.") from exc
     finally:
         try:
             shutil.rmtree(temp_dir)
-        except Exception:
-            pass
+        except OSError:
+            logger.exception("Failed to clean up temporary ZIP scan files.")
 
 
-@app.get("/api/scan")
+@app.post("/api/scan")
 def scan(
   target: str = Query("http://localhost:3000", min_length=1),
   user: User | None = Depends(optional_user),
   session: Session = Depends(get_db),
+  _origin_check: None = Depends(require_same_origin),
 ) -> dict:
   if not domain_service.is_authorized(session, user.id if user else None, target):
     raise HTTPException(status_code=403, detail="Domain ownership has not been verified. Verify this domain before scanning it.")
-  profile = detect_target(target)
-  if profile.kind == "juice_shop":
-    findings, account = run_juice_shop_checks(
-      target,
-      email=os.getenv("JUICE_SHOP_EMAIL"),
-      password=os.getenv("JUICE_SHOP_PASSWORD"),
-      second_email=os.getenv("JUICE_SHOP_SECOND_EMAIL"),
-      second_password=os.getenv("JUICE_SHOP_SECOND_PASSWORD"),
-      basket_id=int(os.getenv("JUICE_SHOP_BASKET_ID", "1")),
+  scanner_results = ScanResults()
+  account = None
+  profile = None
+  try:
+    profile = detect_target(target)
+  except Exception as error:
+    logger.warning(
+      "Target detection failed (error_type=%s).",
+      type(error).__name__,
     )
-  elif profile.kind == "dvwa":
-    findings, account = run_dvwa_checks(
-      target,
-      username=os.getenv("DVWA_USERNAME"),
-      password=os.getenv("DVWA_PASSWORD"),
-      security_level=os.getenv("DVWA_SECURITY_LEVEL", "low"),
+    scanner_results.add_error(
+      "Target detection",
+      "Application fingerprinting",
+      "The application type could not be determined.",
     )
-  elif profile.kind == "generic":
-    findings, account = run_generic_checks(target), None
+    scanner_results.add_skipped(
+      "Dynamic analysis",
+      "Target-specific checks",
+      "Target-specific checks were skipped because fingerprinting failed.",
+    )
+
+  if profile is not None:
+    try:
+      if profile.kind == "juice_shop":
+        scanner_results, account = run_juice_shop_checks(
+          target,
+          email=os.getenv("JUICE_SHOP_EMAIL"),
+          password=os.getenv("JUICE_SHOP_PASSWORD"),
+          second_email=os.getenv("JUICE_SHOP_SECOND_EMAIL"),
+          second_password=os.getenv("JUICE_SHOP_SECOND_PASSWORD"),
+          basket_id=int(os.getenv("JUICE_SHOP_BASKET_ID", "1")),
+        )
+      elif profile.kind == "dvwa":
+        scanner_results, account = run_dvwa_checks(
+          target,
+          username=os.getenv("DVWA_USERNAME"),
+          password=os.getenv("DVWA_PASSWORD"),
+          security_level=os.getenv("DVWA_SECURITY_LEVEL", "low"),
+          include_intrusive_checks=os.getenv(
+            "VIBEPEN_ENABLE_INTRUSIVE_TESTS", ""
+          ).strip().lower() in {"1", "true", "yes", "on"},
+        )
+      elif profile.kind == "generic":
+        scanner_results = run_generic_checks(target)
+      else:
+        scanner_results.add_skipped(
+          "Dynamic analysis",
+          "Target-specific checks",
+          profile.message or "No target-specific checks are available.",
+        )
+      if not isinstance(scanner_results, ScanResults):
+        raw_results = scanner_results
+        scanner_results = run_checks(
+          "Dynamic analysis",
+          [("Target-specific checks", lambda: raw_results)],
+        )
+    except Exception as error:
+      logger.warning(
+        "Target scanner failed (error_type=%s).",
+        type(error).__name__,
+      )
+      scanner_results.add_error(
+        "Dynamic analysis",
+        "Target-specific checks",
+        "Target-specific checks could not complete.",
+      )
+
+  try:
+    network_info = scan_target_network(target)
+    if not isinstance(network_info, dict):
+      raise TypeError("Network scanner returned an invalid result.")
+  except Exception as error:
+    logger.warning(
+      "Host discovery failed (error_type=%s).",
+      type(error).__name__,
+    )
+    network_info = {"status": "error", "open_ports": []}
+
+  network_results = ScanResults()
+  if network_info.get("status") == "success":
+    network_results.check_results.append({
+      "id": "network-host-discovery",
+      "label": "Host and port discovery",
+      "scanner": "Network discovery",
+      "status": "passed",
+      "detail": "Host discovery completed.",
+    })
+  elif network_info.get("status") == "error":
+    network_results.add_error(
+      "Network discovery",
+      "Host and port discovery",
+      "Host discovery could not complete.",
+    )
+    network_info = {"status": "error", "open_ports": []}
   else:
-    findings, account = [], None
+    network_results.add_skipped(
+      "Network discovery",
+      "Host and port discovery",
+      "The network scanner did not report a completion status.",
+    )
 
-  # Run URL-to-IP resolution and Nmap port discovery
-  network_info = scan_target_network(target)
+  secret_results = run_checks(
+    "Browser secret scan",
+    [("Crawled JavaScript", lambda: safe_secret_findings(target))],
+  )
+  all_results = merge_results(scanner_results, network_results, secret_results)
+  findings = list(all_results)
+  report = build_scan_report(target, findings)
+  completed_checks = sum(
+    check["status"] in {"passed", "finding"}
+    for check in all_results.check_results
+  )
+  failed_checks = sum(
+    check["status"] == "error" for check in all_results.check_results
+  )
+  skipped_checks = sum(
+    check["status"] == "skipped" for check in all_results.check_results
+  )
+  if failed_checks and not completed_checks:
+    scan_status = "failed"
+  elif failed_checks or skipped_checks:
+    scan_status = "partial"
+  else:
+    scan_status = "complete"
 
-  report = build_scan_report(target, findings + safe_secret_findings(target))
-  report["target_type"] = profile.label
+  report["scan_status"] = scan_status
+  report["scan_summary"] = {
+    "checks_attempted": completed_checks + failed_checks,
+    "checks_completed": completed_checks,
+    "checks_failed": failed_checks,
+    "checks_skipped": skipped_checks,
+  }
+  report["check_results"] = all_results.check_results
+  report["scanner_errors"] = all_results.scanner_errors
+  report["target_type"] = profile.label if profile is not None else "Website"
   report["scan_type"] = "URL"
-  report["supported"] = profile.supported
-  report["message"] = profile.message
+  report["supported"] = profile.supported if profile is not None else False
+  report["message"] = profile.message if profile is not None else "Target detection failed."
   report["authentication"] = {"checked": account is not None, "account": account}
   report["network_info"] = network_info
-  entry = record_scan(report)
-  report["id"] = entry["id"]
+  _store_scan_report(report, user, session)
   return report
 
 class DomainIn(BaseModel):
@@ -145,7 +575,12 @@ class VerifyIn(BaseModel):
   method: str = "dns"
 
 @app.post("/api/domains")
-def add_domain(body: DomainIn, user: User = Depends(current_user), session: Session = Depends(get_db)) -> dict:
+def add_domain(
+    body: DomainIn,
+    user: User = Depends(current_user),
+    session: Session = Depends(get_db),
+    _origin_check: None = Depends(require_same_origin),
+) -> dict:
   try:
     return domain_service.issue_challenge(session, user.id, body.domain)
   except ValueError as error:
@@ -156,7 +591,13 @@ def get_domains(user: User = Depends(current_user), session: Session = Depends(g
   return {"domains": domain_service.list_domains(session, user.id)}
 
 @app.post("/api/domains/{domain}/verify")
-def verify_domain(domain: str, body: VerifyIn, user: User = Depends(current_user), session: Session = Depends(get_db)) -> dict:
+def verify_domain(
+    domain: str,
+    body: VerifyIn,
+    user: User = Depends(current_user),
+    session: Session = Depends(get_db),
+    _origin_check: None = Depends(require_same_origin),
+) -> dict:
   try:
     return domain_service.verify_domain(session, user.id, domain, body.method)
   except ValueError as error:
@@ -165,27 +606,40 @@ def verify_domain(domain: str, body: VerifyIn, user: User = Depends(current_user
     raise HTTPException(status_code=404, detail="Add this domain first to get a verification token.")
 
 @app.delete("/api/domains/{domain}")
-def delete_domain(domain: str, user: User = Depends(current_user), session: Session = Depends(get_db)) -> dict:
+def delete_domain(
+    domain: str,
+    user: User = Depends(current_user),
+    session: Session = Depends(get_db),
+    _origin_check: None = Depends(require_same_origin),
+) -> dict:
   try:
     return {"deleted": domain_service.remove_domain(session, user.id, domain)}
   except ValueError as error:
     raise HTTPException(status_code=400, detail=str(error))
 
 @app.get("/api/history")
-def history(target: str = Query("http://localhost:3000", min_length=1)) -> dict:
-  return {"target": target.rstrip("/"), "history": get_scan_history(target)}
+def history(
+    target: str = Query("http://localhost:3000", min_length=1),
+    user: User = Depends(current_user),
+    session: Session = Depends(get_db),
+) -> dict:
+  return {"target": target.rstrip("/"), "history": get_scan_history(target, user.id, session)}
 
 
 @app.get("/api/history/all")
-def all_history() -> dict:
-  return {"history": get_all_scan_history()}
+def all_history(user: User = Depends(current_user), session: Session = Depends(get_db)) -> dict:
+  return {"history": get_all_scan_history(user.id, session)}
 
 
 @app.get("/api/history/{scan_id}")
-def history_report(scan_id: str) -> dict:
-  entry = get_scan(scan_id)
+def history_report(
+    scan_id: str,
+    user: User = Depends(current_user),
+    session: Session = Depends(get_db),
+) -> dict:
+  entry = get_scan(scan_id, user.id, session)
   if entry is None:
-    return {"error": "Scan not found."}
+    raise HTTPException(status_code=404, detail="Scan not found.")
   report = dict(entry.get("report", {}))
   report.update({
       "id": entry["id"],
@@ -197,9 +651,14 @@ def history_report(scan_id: str) -> dict:
 
 
 @app.delete("/api/history/{scan_id}")
-def remove_history(scan_id: str) -> dict:
-  if not delete_scan(scan_id):
-    return {"error": "Scan not found."}
+def remove_history(
+    scan_id: str,
+    user: User = Depends(current_user),
+    session: Session = Depends(get_db),
+    _origin_check: None = Depends(require_same_origin),
+) -> dict:
+  if not delete_scan(scan_id, user.id, session):
+    raise HTTPException(status_code=404, detail="Scan not found.")
   return {"deleted": True}
 
 
@@ -367,7 +826,7 @@ DASHBOARD_HTML = """<!doctype html>
       target = $('target-input').value.trim().replace(/\/$/, '');
       if (!/^https?:\/\//i.test(target)) throw new Error('Enter a website address starting with http:// or https://.');
       localStorage.setItem('vibepen-target', target);
-      const response = await fetch(`/api/scan?target=${encodeURIComponent(target)}`);
+      const response = await fetch(`/api/scan?target=${encodeURIComponent(target)}`, { method: 'POST' });
       if (!response.ok) throw new Error(await response.text());
       render(await response.json()); await loadHistory(); $('status').textContent = 'Scan complete';
     }

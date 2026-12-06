@@ -44,7 +44,7 @@ def serve(monkeypatch, routes):
             raise v.requests.ConnectionError("no route")
         return routes[url]
 
-    monkeypatch.setattr(v.requests, "get", fake_get)
+    monkeypatch.setattr(v, "safe_get", fake_get)
     return calls
 
 
@@ -70,6 +70,17 @@ def test_private_host_is_refused_without_any_request(monkeypatch):
     calls = serve(monkeypatch, {"https://example.com/": FakeResponse(body=page())})
     assert v._check_meta("example.com", TOKEN) is False
     assert calls == []
+
+
+def test_homepage_request_is_blocked_if_dns_changes_to_private(monkeypatch):
+    monkeypatch.setattr(v, "_is_public_host", lambda _domain: True)
+    monkeypatch.setattr(
+        "outbound_requests.socket.getaddrinfo",
+        lambda *_args, **_kwargs: [(2, 1, 6, "", ("169.254.169.254", 0))],
+    )
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("outbound_requests.socket.create_connection", lambda *_args, **_kwargs: pytest.fail("socket must not connect"))
+        assert v._check_meta("example.com", TOKEN) is False
 
 
 def test_same_host_redirect_is_followed(monkeypatch):

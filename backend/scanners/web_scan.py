@@ -1,7 +1,8 @@
 import sys
-from urllib.parse import urlparse
 
 import requests
+
+from outbound_requests import SafeSession, normalize_http_url, url_origin
 
 from scanners.playwright_crawler import crawl
 from scanners.secret_scanner import scan_text_for_secrets
@@ -12,20 +13,22 @@ MAX_BYTES = 5 * 1024 * 1024
 
 def scan_site_secrets(start_url):
     """Crawl the site in a real browser, then look for leaked keys inside every JavaScript file it loaded."""
-    site = urlparse(start_url).netloc
+    start_url = normalize_http_url(start_url)
+    site = url_origin(start_url)
     crawled = crawl(start_url)
     findings = []
 
-    for script_url in crawled["scripts"][:MAX_SCRIPTS]:
-        if urlparse(script_url).netloc != site:
-            continue  # never touch files from other websites
-        try:
-            response = requests.get(script_url, timeout=8)
-        except requests.RequestException:
-            continue
-        if len(response.content) > MAX_BYTES:
-            continue
-        findings.extend(scan_text_for_secrets(response.text, script_url))
+    with SafeSession({site}) as session:
+        for script_url in crawled["scripts"][:MAX_SCRIPTS]:
+            if url_origin(script_url) != site:
+                continue  # never touch files from other websites
+            try:
+                response = session.get(script_url, timeout=8)
+            except requests.RequestException:
+                continue
+            if len(response.content) > MAX_BYTES:
+                continue
+            findings.extend(scan_text_for_secrets(response.text, script_url))
 
     return findings, crawled
 
@@ -40,8 +43,5 @@ if __name__ == "__main__":
 
 
 def safe_secret_findings(start_url):
-    """Used by the live scan. If the browser part fails, the rest of the scan still works."""
-    try:
-        return scan_site_secrets(start_url)[0]
-    except Exception:
-        return []
+    """Run the browser secret scan and propagate failures to the scan report."""
+    return scan_site_secrets(start_url)[0]

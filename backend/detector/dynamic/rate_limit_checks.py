@@ -12,7 +12,7 @@ def check_rate_limit(session: requests.Session, url: str, attempts: int = 15, de
                 got_throttled = True
                 break
         except requests.RequestException:
-            pass
+            return [{"error": "request failed"}]
         time.sleep(delay)
 
     if not got_throttled:

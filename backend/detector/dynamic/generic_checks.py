@@ -1,14 +1,12 @@
 from urllib.parse import urlparse
 
-import requests
+from outbound_requests import safe_get
+from detector.dynamic.results import ScanResults, run_checks
 
 
-def run_generic_checks(base_url: str) -> list[dict]:
+def _check_response(base_url: str) -> list[dict]:
     findings = []
-    try:
-        response = requests.get(base_url.rstrip("/"), timeout=5, allow_redirects=True)
-    except requests.RequestException as error:
-        return [{"error": f"request failed: {error}"}]
+    response = safe_get(base_url.rstrip("/"), timeout=5, allow_redirects=True)
 
     final_url = response.url
     if urlparse(final_url).scheme != "https":
@@ -32,3 +30,10 @@ def run_generic_checks(base_url: str) -> list[dict]:
             "location": final_url,
         })
     return findings
+
+
+def run_generic_checks(base_url: str) -> ScanResults:
+    return run_checks(
+        "Generic checks",
+        [("HTTPS and security headers", lambda: _check_response(base_url))],
+    )

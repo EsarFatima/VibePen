@@ -30,8 +30,8 @@ function Start-TargetContainer([string] $name, [string] $image, [string] $portMa
 Start-TargetContainer 'juice-shop' 'bkimminich/juice-shop' '3000:3000'
 Start-TargetContainer 'dvwa' 'vulnerables/web-dvwa' '8080:80'
 
-$backendCommand = "Set-Location '$root\backend'; & '.\venv\Scripts\python.exe' -m uvicorn app:app --host 0.0.0.0 --port 8000"
-$frontendCommand = "Set-Location '$root\frontend'; npm run dev -- --host 0.0.0.0"
+$backendCommand = "Set-Location '$root\backend'; `$env:VIBEPEN_COOKIE_SECURE = 'false'; `$env:VIBEPEN_ALLOW_LOCAL_SANDBOX = 'true'; & '.\venv\Scripts\python.exe' -m uvicorn app:app --host 127.0.0.1 --port 8000"
+$frontendCommand = "Set-Location '$root\frontend'; `$env:PORT = '8443'; `$env:FIGMA_DEV_SERVER_HOST = '127.0.0.1'; npm run dev"
 Start-Process powershell.exe -WorkingDirectory (Join-Path $root 'backend') -ArgumentList '-NoExit', '-Command', $backendCommand
 Start-Process powershell.exe -WorkingDirectory (Join-Path $root 'frontend') -ArgumentList '-NoExit', '-Command', $frontendCommand
 

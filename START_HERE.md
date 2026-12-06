@@ -178,7 +178,7 @@ The dashboard runs a scan on startup and again when `Run New Scan` is clicked. F
 With the backend running, use a third terminal:
 
 ```powershell
-Invoke-WebRequest "http://localhost:8000/api/scan?target=http%3A%2F%2Flocalhost%3A3000"
+Invoke-WebRequest -Method Post -Headers @{ Origin = "http://localhost:8443" } "http://localhost:8000/api/scan?target=http%3A%2F%2Flocalhost%3A3000"
 ```
 
 A successful response should include `findings`, `total_findings`, `severity_counts`, and `risk_score`.

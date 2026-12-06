@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from db import AuthSession, EmailToken, User, get_db, utcnow
 from mailer import send_email
+from request_security import require_same_origin
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 hasher = PasswordHasher()
@@ -20,6 +21,16 @@ SESSION_DAYS = 30
 VERIFY_HOURS = 24
 APP_URL = os.getenv("APP_URL", "http://localhost:8443")
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def _cookie_secure_setting() -> bool:
+    value = os.getenv("VIBEPEN_COOKIE_SECURE", "true").strip().lower()
+    if value not in {"true", "false"}:
+        raise RuntimeError("VIBEPEN_COOKIE_SECURE must be set to 'true' or 'false'.")
+    return value == "true"
+
+
+COOKIE_SECURE = _cookie_secure_setting()
 
 
 class Credentials(BaseModel):
@@ -54,7 +65,7 @@ def _start_session(response: Response, db: Session, user: User):
     db.commit()
     response.set_cookie(
         COOKIE, token, max_age=SESSION_DAYS * 86400,
-        httponly=True, samesite="lax", secure=False,  # set secure=True behind HTTPS
+        httponly=True, samesite="lax", secure=COOKIE_SECURE,
     )
 
 
@@ -110,7 +121,12 @@ def optional_user(
 
 
 @router.post("/register", status_code=201)
-def register(body: Credentials, background: BackgroundTasks, db: Session = Depends(get_db)):
+def register(
+    body: Credentials,
+    background: BackgroundTasks,
+    db: Session = Depends(get_db),
+    _origin_check: None = Depends(require_same_origin),
+):
     email = body.email.strip().lower()
     if not EMAIL_RE.match(email):
         raise HTTPException(422, "Enter a valid email address")
@@ -126,7 +142,12 @@ def register(body: Credentials, background: BackgroundTasks, db: Session = Depen
 
 
 @router.post("/verify-email")
-def verify_email(body: TokenBody, response: Response, db: Session = Depends(get_db)):
+def verify_email(
+    body: TokenBody,
+    response: Response,
+    db: Session = Depends(get_db),
+    _origin_check: None = Depends(require_same_origin),
+):
     row = db.query(EmailToken).filter_by(token_hash=_hash_token(body.token)).first()
     if not row or row.expires_at < utcnow():
         raise HTTPException(400, "This link is invalid or has expired")
@@ -141,7 +162,12 @@ def verify_email(body: TokenBody, response: Response, db: Session = Depends(get_
 
 
 @router.post("/resend-verification")
-def resend_verification(body: EmailBody, background: BackgroundTasks, db: Session = Depends(get_db)):
+def resend_verification(
+    body: EmailBody,
+    background: BackgroundTasks,
+    db: Session = Depends(get_db),
+    _origin_check: None = Depends(require_same_origin),
+):
     user = db.query(User).filter_by(email=body.email.strip().lower()).first()
     if user and not user.email_verified:
         _queue_verification(db, user, background)
@@ -150,7 +176,12 @@ def resend_verification(body: EmailBody, background: BackgroundTasks, db: Sessio
 
 
 @router.post("/login")
-def login(body: Credentials, response: Response, db: Session = Depends(get_db)):
+def login(
+    body: Credentials,
+    response: Response,
+    db: Session = Depends(get_db),
+    _origin_check: None = Depends(require_same_origin),
+):
     user = db.query(User).filter_by(email=body.email.strip().lower()).first()
     try:
         if not user:
@@ -169,11 +200,17 @@ def logout(
     response: Response,
     token: str | None = Cookie(default=None, alias=COOKIE),
     db: Session = Depends(get_db),
+    _origin_check: None = Depends(require_same_origin),
 ):
     if token:
         db.query(AuthSession).filter_by(token_hash=_hash_token(token)).delete()
         db.commit()
-    response.delete_cookie(COOKIE)
+    response.delete_cookie(
+        COOKIE,
+        httponly=True,
+        samesite="lax",
+        secure=COOKIE_SECURE,
+    )
     return {"ok": True}
 
 

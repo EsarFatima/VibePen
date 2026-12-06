@@ -5,13 +5,14 @@ which record, and whether a given user may scan a given target.
 """
 import secrets
 from datetime import timedelta
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 import verification as v
 from db import Domain, utcnow
+from outbound_requests import is_local_sandbox_url
 
 _CHECKERS = {"dns": "_check_dns", "file": "_check_file", "meta": "_check_meta"}
 _FAILURE_LABEL = {
@@ -123,7 +124,8 @@ def is_authorized(session: Session, user_id, target: str) -> bool:
         return False
     host = host.lower().rstrip(".")
     if host in v.SANDBOX_HOSTS:
-        return True
+        normalized_target = target if urlsplit(target).scheme else f"http://{target.lstrip('/')}"
+        return is_local_sandbox_url(normalized_target)
     if user_id is None:
         return False
     rows = session.query(Domain).filter(

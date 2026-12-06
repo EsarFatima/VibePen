@@ -22,6 +22,8 @@ from urllib.parse import urljoin, urlparse
 from bs4 import BeautifulSoup
 import requests
 
+from outbound_requests import SafeSession, normalize_http_url
+
 # Compiled regex patterns for known high-risk API keys and credentials
 SECRET_PATTERNS: List[Dict[str, Any]] = [
     {
@@ -144,31 +146,25 @@ def scan_target_secrets(target_url: str, max_scripts: int = 8) -> List[Dict[str,
     4. Scans each bundle for exposed secrets.
     """
     findings: List[Dict[str, Any]] = []
-    session = requests.Session()
-    session.headers.update({"User-Agent": "VibePen-Security-Scanner/1.0"})
-
-    try:
-        root_resp = session.get(target_url, timeout=5)
-        html_text = root_resp.text
-    except requests.RequestException:
-        # If target is unreachable, return empty findings gracefully
-        return []
-
-    # 1. Scan root HTML (including inline scripts)
-    findings.extend(scan_text_for_secrets(html_text, f"{target_url} (HTML/inline)"))
-
-    # 2. Extract script bundles
-    script_urls = extract_script_urls(html_text, target_url)
-
-    # 3. Download and inspect each script bundle (capped at max_scripts for performance)
-    for script_url in script_urls[:max_scripts]:
+    target_url = normalize_http_url(target_url)
+    with SafeSession() as session:
+        session.headers.update({"User-Agent": "VibePen-Security-Scanner/1.0"})
         try:
-            js_resp = session.get(script_url, timeout=5)
-            # Only analyze text/javascript or readable code files under 5MB
-            if len(js_resp.content) > 5 * 1024 * 1024:
-                continue
-            findings.extend(scan_text_for_secrets(js_resp.text, script_url))
+            root_resp = session.get(target_url, timeout=5)
+            html_text = root_resp.text
         except requests.RequestException:
-            continue
+            return []
+
+        findings.extend(scan_text_for_secrets(html_text, f"{target_url} (HTML/inline)"))
+        script_urls = extract_script_urls(html_text, target_url)
+
+        for script_url in script_urls[:max_scripts]:
+            try:
+                js_resp = session.get(script_url, timeout=5)
+                if len(js_resp.content) > 5 * 1024 * 1024:
+                    continue
+                findings.extend(scan_text_for_secrets(js_resp.text, script_url))
+            except requests.RequestException:
+                continue
 
     return findings

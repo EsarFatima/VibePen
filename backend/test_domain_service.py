@@ -98,6 +98,13 @@ def test_sandbox_hosts_allowed_for_everyone(session):
     for user in (None, USER_A):
         assert ds.is_authorized(session, user, "http://localhost:3000") is True
         assert ds.is_authorized(session, user, "http://127.0.0.1:8080") is True
+        assert ds.is_authorized(session, user, "http://localhost:9000") is False
+        assert ds.is_authorized(session, user, "http://127.0.0.1:22") is False
+
+
+def test_sandbox_hosts_require_local_development_opt_in(session, monkeypatch):
+    monkeypatch.setenv("VIBEPEN_ALLOW_LOCAL_SANDBOX", "false")
+    assert ds.is_authorized(session, None, "http://localhost:3000") is False
 
 
 def test_verified_domain_authorizes_only_its_owner(session, monkeypatch):

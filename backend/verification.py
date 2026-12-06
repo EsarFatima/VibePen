@@ -21,6 +21,8 @@ import dns.exception
 import dns.resolver
 import requests
 
+from outbound_requests import safe_get
+
 STORE = Path(__file__).with_name("verified_domains.json")
 VALID_DAYS = 30
 SANDBOX_HOSTS = {"localhost", "127.0.0.1", "::1"}
@@ -132,7 +134,7 @@ def _check_file(domain: str, token: str) -> bool:
         return False
     for scheme in ("https", "http"):
         try:
-            response = requests.get(f"{scheme}://{domain}{FILE_PATH}", timeout=5, allow_redirects=False)
+            response = safe_get(f"{scheme}://{domain}{FILE_PATH}", timeout=5, allow_redirects=False)
         except requests.RequestException:
             continue
         if response.status_code == 200 and response.text.strip() == expected:
@@ -175,7 +177,7 @@ def _fetch_homepage(domain: str) -> str | None:
         url = f"{scheme}://{domain}/"
         for _ in range(MAX_REDIRECTS + 1):
             try:
-                response = requests.get(
+                response = safe_get(
                     url, timeout=5, allow_redirects=False, stream=True,
                     headers={"User-Agent": "VibePen-Verifier/1.0"},
                 )

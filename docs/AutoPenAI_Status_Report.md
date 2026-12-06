@@ -22,7 +22,7 @@ The team is divided into: **Person 1** (static analyzer), **Person 2A** (dynamic
   - `dvwa` container → `http://localhost:8080`
   - `juice-shop` container → `http://localhost:3000`
 - **Known gotcha, already solved:** DVWA needs a one-time manual step after first container start — visit `http://localhost:8080/setup.php` and click "Create/Reset Database," or login will silently fail and bounce to setup.php. This is documented in `docs/AutoPenAI_Team_Onboarding.md`.
-- DVWA admin password has been **changed from the default `password` to `iamesar`** on this dev machine. This is stored in `.env` (gitignored). If teammates use their own DVWA instance, the default `admin`/`password` still applies unless they've also changed it.
+- DVWA credentials are local-only and must be configured through an ignored `.env` file or environment variables. Do not copy real credentials into project documentation.
 - Reference docs already in repo:
   - `docs/AutoPenAI_Team_Onboarding.md` — full setup instructions for new machines
   - `docs/evaluation_notes.md` — DVWA security-level test results (see section 5 below)
@@ -132,7 +132,7 @@ Per the task doc, Person 3 should be building, in `backend/detector/scoring/` an
 - DVWA's security level is **not** purely session-based — it appears to persist more globally than expected; but our code explicitly calls `set_dvwa_security()` every run anyway, so this is a non-issue in practice as long as that function is used.
 - Always run detector scripts as modules from the `backend/` folder: `python -m detector.dynamic.xxx`, never `python detector\dynamic\xxx.py` directly, or imports break.
 - If `ImportError: cannot import name X from Y` shows up, the file exists but is empty/wasn't saved after pasting — this has happened multiple times this session, always check the file isn't blank first.
-- DVWA admin password on this dev machine is `iamesar`, not the default `password` — stored in `.env`, not hardcoded in committed code.
+- DVWA credentials are machine-specific; use the local ignored `.env` file or environment variables and never record real values in documentation.
 
 ---
 
@@ -232,10 +232,10 @@ Implemented in `backend/app.py`:
 - Simple language for non-technical users
 - Recent scan timeline
 - Target-specific scan history
-- `GET /api/scan`
+- `POST /api/scan`
 - `GET /api/history`
 
-History is stored locally in `backend/scan_history.json`. The current page is a functional prototype; it is intentionally simple and can later be replaced by the Figma-designed UI without changing the scan API.
+Authenticated scan history is stored in the database and scoped to each account. Existing records in `backend/scan_history.json` are not imported because they have no reliable owner mapping. The current page is a functional prototype; it is intentionally simple and can later be replaced by the Figma-designed UI without changing the scan API.
 
 ### Team ownership of current work
 
@@ -306,10 +306,10 @@ The Vite development server proxies `/api` requests to `http://localhost:8000`.
 
 ### Verification completed
 
-- Frontend tests: `2 passed`.
+- Frontend tests: `6 passed`.
 - Frontend production build: passed.
 - Backend syntax checks: passed.
-- `GET /api/scan?target=http://localhost:3000`: passed with findings and network data.
+- `POST /api/scan?target=http://localhost:3000`: passed with findings and network data.
 - `GET /api/history`: passed.
 - Frontend `/api` proxy: HTTP 200.
 - Network scanner: passed using the Python socket fallback.
@@ -462,11 +462,36 @@ OWASP Juice Shop (deliberately vulnerable app), uploaded as a ZIP.
 ### How to re-run
 `python benchmark/run_benchmark.py` from the `backend` folder. Target folders are set in `backend/benchmark/expected.json`.
 
-### Still to do 
-- Scope Guard: block private/loopback addresses and re-check redirects (TC-02).
-- Test the ownership check on a page we own (e.g. GitHub Pages).
-- Dependency checker: registry failure should say "check incomplete", not "missing".
-- Domain verification tokens: code stores them raw, report says hashed.
-- Account isolation on the scan history endpoints.
-- Show ZIP-upload results on the dashboard.
-- Test on 2–3 real vibe-coded projects the rules were not written for.
+### Remaining follow-up
+- Hash domain-verification challenge tokens at rest; the current implementation stores the token so it can be displayed to the domain owner.
+- Test ownership verification against a page we control.
+- Benchmark against additional projects the rules were not tuned on.
+
+The outbound scope checks, account-isolated history routes, and ZIP report display listed in earlier versions of this section have since been implemented.
+
+## 17. Current security behavior and limitations
+
+This section describes the current implementation and supersedes older TODOs above when they conflict.
+
+### Scan completion and errors
+
+- URL scan reports include `scan_status` (`complete`, `partial`, or `failed`), per-check outcomes, and safe scanner-error messages. A missing or failed check is not rendered as a passed check.
+- ZIP reports include dependency-check outcomes: registry failures and invalid manifests are errors, while the package cap and non-registry sources are reported as skipped coverage. These outcomes affect `scan_status` instead of appearing clean.
+- The dashboard shows only backend-provided checks and coverage counts. It explicitly says that the reported checks are not comprehensive security coverage.
+- Starting a new URL or ZIP scan clears the displayed prior report. A failed request shows an alert instead of making an old or empty report look like the new result.
+- ZIP scans return the existing report schema plus file-analysis summary and dependency check data. The UI distinguishes files analyzed from files not scanned.
+
+### Request and target protections
+
+- Cookie-backed scan, domain-management, history-delete, and logout requests require an exact allowed Origin or Referer; the frontend and target URL are validated separately.
+- Outbound HTTP uses `SafeSession`: it rejects private/non-global DNS answers, pins validated addresses, disables environment proxies, requires TLS verification, and restricts redirects to the original origin. The local sandbox exception is opt-in and limited to explicitly named localhost hosts and ports.
+- Outbound requests have bounded timeouts and non-streamed response bodies. Explicit streaming callers must enforce their own read bound; the domain-verification page reader does so.
+- Browser crawling is same-origin constrained but is not an operating-system network sandbox. Only scan systems and domains you are authorized to test.
+
+### Static and dynamic coverage limits
+
+- ZIP static analysis scans supported text/configuration files selected by the analyzer. Binary files and excluded files are not treated as source text; the report's file counts are not a guarantee that every archive entry was analyzed.
+- Git metadata/history is not scanned. Secrets present only in old Git commits are therefore outside current ZIP-scan coverage.
+- Dynamic checks are profile-specific and intentionally limited. Missing credentials, unsupported checks, and opt-in checks are reported as skipped; a clean result from these checks does not prove that the target is secure.
+- Stored XSS is opt-in because it may persist test data on the target. Review and clean the authorized lab target after opting in.
+- The automated tests cover scanner orchestration, response limits, exact-origin authorization, and cleanup. No live Docker target was exercised for this status update.
