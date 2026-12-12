@@ -4,10 +4,12 @@
 
 DVWA's security levels (Low/Medium/High/Impossible) are a teaching construct specific to DVWA — real-world websites have no equivalent toggle. We use these levels purely as a controlled way to measure our detector's sensitivity: does it only catch the most blatant, unmitigated version of a vulnerability, or does it still catch partially-mitigated versions? This is a repeatable robustness test, not a feature the final tool needs for arbitrary real targets.
 
+**Current implementation note:** the results below are historical evaluation notes, not a description of current scan behavior. The current runner does not change DVWA's security level or submit Stored XSS data; Stored XSS is skipped to keep scans read-only. Reproduce the historical measurements manually in an authorized lab before treating them as current validation evidence.
+
 ## Methodology
 
 - Target: DVWA (Docker container, `bkimminich/juice-shop` sibling setup — actually `vulnerables/web-dvwa`)
-- Our script (`run_dynamic_injection.py`) explicitly sets the DVWA security level programmatically via `set_dvwa_security()` before each test run, overriding whatever the browser UI shows — this makes tests repeatable and independent of manual browser state.
+- The historical evaluation script explicitly set DVWA's security level before each run. The current `run_dynamic_injection.py` does not change target configuration; record and configure the lab's security level manually when reproducing these results.
 - Checks tested:
   - `check_sql_injection_error_based` — sends a single quote (`'`) as the `id` param, checks for leaked DB error text
   - `check_sql_injection_boolean` — compares response length between a TRUE (`' OR '1'='1`) and FALSE (`' OR '1'='2`) payload, threshold: >50 char difference
@@ -28,7 +30,7 @@ DVWA's security levels (Low/Medium/High/Impossible) are a teaching construct spe
 
 **Reflected XSS detection remains constant through Medium and High.** This reveals that DVWA's XSS filtering at these levels only blocks specific literal patterns (commonly `<script>` tags), not arbitrary HTML-like markers. Our test payload format (`<xsstest_XXXXXXXX>`) isn't a real script tag, so it bypasses this naive blacklist-style filtering. This is a realistic, useful finding: blacklist-based XSS filters are commonly bypassed by anything outside the exact filtered pattern.
 
-**Stored XSS detection:** Successfully detects stored XSS vulnerability at Low and Medium security levels. At High and Impossible levels, the input is properly escaped and the payload is not reflected back. This was fixed during this evaluation session by making the CSRF token optional on the guestbook form submission (the stored XSS form does not require a CSRF token, unlike other DVWA forms).
+**Stored XSS:** Historical tests submitted persistent content and reported detection at Low and Medium. The current scanner does not submit this test because it can modify target data; this historical behavior is not part of current URL scans.
 
 **Limitation to state explicitly:** our SQLi payloads are quote-based only (error-based and boolean-based via `'`). We have not tested payload variants that might bypass `mysqli_real_escape_string()`-style escaping (e.g., numeric-context injection without quotes, since the `id` field is used in a numeric comparison in some DVWA variants). This means "0 findings at Medium/High" should be read as "not detected by our current payload set," not "definitively not vulnerable" — an important distinction for the report's honesty.
 

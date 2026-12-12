@@ -60,13 +60,37 @@ def check_stored_xss(session: requests.Session, page_url: str, name_field: str, 
     return findings
 
 if __name__ == "__main__":
+    import os
+
     from detector.dynamic.auth_session import login_dvwa
-    session = login_dvwa("http://localhost:8080", username="admin", password="password")
 
-    reflected_url = "http://localhost:8080/vulnerabilities/xss_r/"
-    print("Reflected:", check_reflected_xss(session, reflected_url, "name"))
+    session = login_dvwa(
+        "http://localhost:8080",
+        username="admin",
+        password="password",
+    )
+    try:
+        reflected_url = "http://localhost:8080/vulnerabilities/xss_r/"
+        print(
+            "Reflected:",
+            check_reflected_xss(session, reflected_url, "name"),
+        )
 
-    stored_url = "http://localhost:8080/vulnerabilities/xss_s/"
-    print("Stored:", check_stored_xss(session, stored_url, "txtName", "mtxMessage"))
+        # Stored XSS writes persistent content to the target.
+        # Require explicit opt-in before running it.
+        include_stored_xss = os.getenv(
+            "VIBEPEN_ENABLE_INTRUSIVE_TESTS", ""
+        ).strip().lower() in {"1", "true", "yes", "on"}
 
-    
+        if include_stored_xss:
+            stored_url = "http://localhost:8080/vulnerabilities/xss_s/"
+            print(
+                "Stored:",
+                check_stored_xss(
+                    session, stored_url, "txtName", "mtxMessage"
+                ),
+            )
+        else:
+            print("Stored XSS skipped (explicit opt-in required).")
+    finally:
+        session.close()

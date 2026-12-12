@@ -1,6 +1,6 @@
 import { ChangeEvent, FormEvent, ReactNode, useEffect, useMemo, useRef, useState } from 'react'
 
-type CheckStatus = 'passed' | 'low' | 'medium' | 'high' | 'critical' | 'na' | 'skipped'
+type CheckStatus = 'passed' | 'finding' | 'error' | 'low' | 'medium' | 'high' | 'critical' | 'na' | 'skipped'
 type FindingState = 'open' | 'false_positive' | 'resolved'
 
 interface Check { id: string; label: string; category: string; status: CheckStatus; detail: string }
@@ -13,30 +13,106 @@ interface Finding {
   recommendation: string
   location: string
   confidence: number
+  source?: string
   state?: FindingState
 }
 interface ScanReportFinding {
   id?: string; type: string; severity: string; title?: string; description?: string
-  evidence?: string; remediation?: string; location?: string; confidence?: number
+  evidence?: string; remediation?: string; location?: string; confidence?: number; source?: string
+}
+interface ScanCheckResult {
+  id?: string; label?: string; category?: string; scanner?: string
+  status: string; detail?: string
+}
+interface ScanError {
+  scanner: string; check: string; message: string
+}
+interface BrowserPageObservation { url: string; status: string; detail?: string }
+interface BrowserApiObservation { method: string; url: string; status?: number }
+interface BrowserObservations {
+  pages: BrowserPageObservation[]
+  links_inspected: number
+  forms_inspected: number
+  scripts_discovered: number
+  scripts_inspected: number
+  api_observations: BrowserApiObservation[]
+  blocked_requests: number
+  out_of_scope_requests_blocked: number
+  resource_limit_reached: boolean
+  link_limit_reached: boolean
+  page_limit_reached: boolean
+  secret_scan_incomplete: boolean
 }
 export interface ScanReport {
   id?: string
   target: string
   target_type?: string
+  scan_type?: string
+  scan_status?: 'complete' | 'partial' | 'failed'
   scanned_at?: string
   risk_score: number
   findings: ScanReportFinding[]
+  check_results?: ScanCheckResult[]
+  scanner_errors?: ScanError[]
+  browser_observations?: BrowserObservations
+  scan_summary?: {
+    checks_attempted: number
+    checks_completed: number
+    checks_failed: number
+    checks_skipped: number
+  }
+  analysis_summary?: {
+    files_scanned: number
+    files_not_scanned: number
+    git_history_scanned: boolean
+  }
   network_info?: {
     scanner?: string; hostname?: string; ip_address?: string; is_local?: boolean
     open_ports?: Array<{ port: number; protocol?: string; service?: string }>
     duration_seconds?: number
   }
 }
+
+export async function readUploadScanReport(response: Pick<Response, 'ok' | 'json'>): Promise<ScanReport> {
+  let body: unknown
+  try {
+    body = await response.json()
+  } catch {
+    throw new Error('The source scan could not complete.')
+  }
+
+  if (!body || typeof body !== 'object') {
+    throw new Error(response.ok ? 'The source scan returned an invalid report.' : 'The source scan could not complete.')
+  }
+
+  const data = body as Record<string, unknown>
+  if (!response.ok || data.error || data.detail) {
+    const message = typeof data.detail === 'string'
+      ? data.detail
+      : typeof data.error === 'string'
+        ? data.error
+        : 'The source scan could not complete.'
+    throw new Error(message)
+  }
+
+  if (typeof data.target !== 'string' || typeof data.risk_score !== 'number' || !Array.isArray(data.findings)) {
+    throw new Error('The source scan returned an invalid report.')
+  }
+
+  return body as ScanReport
+}
+
 export interface HistoryEntry {
   id: string; scanned_at: string; target: string; target_type?: string
   risk_score: number; total_findings: number; severity_counts?: Record<string, number>
   report?: ScanReport
 }
+type HistoryLoadResult =
+  | { kind: 'loaded'; history: HistoryEntry[] }
+  | { kind: 'unauthenticated'; history: HistoryEntry[] }
+  | { kind: 'error' }
+type HistoryResponse = Pick<Response, 'ok' | 'status' | 'json'>
+type HistoryFetcher = (url: string) => Promise<HistoryResponse>
 type DomainStatus = 'pending' | 'verified' | 'expired' | 'failed'
 type VerificationMethod = 'DNS TXT' | 'File upload' | 'Meta tag'
 interface DomainRecord {
@@ -49,30 +125,17 @@ interface DomainRecord {
   error?: string
 }
 
-const fallbackChecks: Check[] = [
-  ['auth_login_brute', 'Brute-force protection', 'Authentication & access control', 'passed', 'Login attempts are rate limited.'],
-  ['cross_account_basket', 'Cross-account basket access', 'Authentication & access control', 'critical', "One account can access another account's private basket data."],
-  ['auth_user_area', 'Authenticated user area', 'Authentication & access control', 'passed', 'Authenticated routes require a valid session.'],
-  ['priv_escalation', 'Privilege escalation', 'Authentication & access control', 'skipped', 'Two authorized test accounts were not provided.'],
-  ['sql_injection', 'SQL injection', 'Injection & input handling', 'high', 'The login endpoint accepts unsanitized input in the email field.'],
-  ['xss_reflected', 'Reflected XSS', 'Injection & input handling', 'medium', 'Search terms are reflected without HTML encoding.'],
-  ['cmd_injection', 'Command injection', 'Injection & input handling', 'passed', 'No command injection was detected.'],
-  ['xxe', 'XXE / XML injection', 'Injection & input handling', 'na', 'The target does not expose an XML processing surface.'],
-  ['csp', 'Content Security Policy', 'Browser safety', 'passed', 'A content security policy is present.'],
-  ['cors', 'CORS configuration', 'Browser safety', 'critical', 'Authenticated endpoints allow wildcard origins.'],
-  ['clickjacking', 'Clickjacking (X-Frame-Options)', 'Browser safety', 'passed', 'Frame embedding is restricted.'],
-  ['stack_trace', 'Stack trace disclosure', 'Error handling', 'passed', 'No stack traces were exposed in error responses.'],
-  ['verbose_errors', 'Verbose error messages', 'Error handling', 'na', 'No applicable error surface was found.'],
-  ['https_redirect', 'HTTPS redirect', 'Configuration & transport', 'passed', 'HTTP requests redirect to HTTPS.'],
-  ['hsts', 'HSTS header', 'Configuration & transport', 'skipped', 'Could not verify HSTS because HTTPS-only access may be required.'],
-  ['tls_version', 'TLS version check', 'Configuration & transport', 'na', 'TLS could not be evaluated for this local target.'],
-].map(([id, label, category, status, detail]) => ({ id, label, category, status: status as CheckStatus, detail }))
-
-const statusOrder: Record<CheckStatus, number> = { passed: 0, critical: 1, high: 2, medium: 3, low: 4, skipped: 5, na: 6 }
+const statusOrder: Record<CheckStatus, number> = { error: 0, critical: 1, high: 2, medium: 3, low: 4, finding: 5, passed: 6, skipped: 7, na: 8 }
 
 function normalizeSeverity(value: string): Finding['severity'] {
   const severity = value.toLowerCase()
   return severity === 'critical' || severity === 'high' || severity === 'medium' ? severity : 'low'
+}
+
+function normalizeCheckStatus(value: string): CheckStatus {
+  return ['passed', 'finding', 'error', 'critical', 'high', 'medium', 'low', 'skipped', 'na'].includes(value)
+    ? value as CheckStatus
+    : 'error'
 }
 
 export function mapReport(report: ScanReport) {
@@ -85,13 +148,20 @@ export function mapReport(report: ScanReport) {
     recommendation: item.remediation ?? 'Review this result manually.',
     location: item.location ?? 'Unknown location',
     confidence: Math.round((item.confidence ?? 0) * 100),
+    source: item.source,
     state: 'open' as FindingState,
   }))
-  const dynamicChecks: Check[] = reportFindings.map(finding => ({
-    id: `backend-${finding.id}`, label: finding.label, category: 'Backend scan result',
-    status: finding.severity, detail: finding.summary,
+  const checks: Check[] = report.scan_type === 'ZIP' ? [] : (report.check_results ?? []).map((item, index) => ({
+    id: item.id ?? `${item.scanner ?? 'scanner'}-${index}`,
+    label: item.label ?? item.scanner ?? 'Security check',
+    category: item.category ?? item.scanner ?? 'Dynamic scan',
+    status: normalizeCheckStatus(item.status),
+    detail: item.detail ?? 'No check details are available.',
   }))
-  return { findings: reportFindings, checks: [...fallbackChecks.filter(check => !['critical', 'high', 'medium', 'low'].includes(check.status)), ...dynamicChecks] }
+  return {
+    findings: reportFindings,
+    checks,
+  }
 }
 
 function navigate(path: string) {
@@ -139,6 +209,51 @@ function guestHistory() {
   return JSON.parse(localStorage.getItem('vibepen-guest-history') ?? '[]') as HistoryEntry[]
 }
 
+export async function loadHistoryForUser(
+  user: { email?: string } | null,
+  fetchHistory: HistoryFetcher = url => fetch(url),
+  readGuestHistory: () => HistoryEntry[] = guestHistory,
+): Promise<HistoryLoadResult> {
+  const guestEntries = (): HistoryEntry[] => {
+    try {
+      return readGuestHistory()
+    } catch {
+      console.warn('Unable to load scan history.')
+      return []
+    }
+  }
+
+  if (!user?.email) {
+    try {
+      return { kind: 'loaded', history: readGuestHistory() }
+    } catch {
+      console.warn('Unable to load scan history.')
+      return { kind: 'error' }
+    }
+  }
+
+  try {
+    const response = await fetchHistory('/api/history/all')
+    if (response.status === 401) {
+      return { kind: 'unauthenticated', history: guestEntries() }
+    }
+    if (!response.ok) {
+      console.warn('Unable to load scan history.')
+      return { kind: 'error' }
+    }
+
+    const data = await response.json() as { history?: unknown }
+    if (!Array.isArray(data.history)) {
+      console.warn('Unable to load scan history.')
+      return { kind: 'error' }
+    }
+    return { kind: 'loaded', history: data.history as HistoryEntry[] }
+  } catch {
+    console.warn('Unable to load scan history.')
+    return { kind: 'error' }
+  }
+}
+
 function saveGuestReport(report: ScanReport) {
   const findings = report.findings ?? []
   const severity_counts = findings.reduce<Record<string, number>>((counts, finding) => {
@@ -167,12 +282,12 @@ function downloadReport(report: ScanReport, format: string) {
     mime = 'text/markdown'
   }
   if (format === 'csv') {
-    content = ['title,severity,location,evidence', ...findings.map(item => [item.title ?? item.type, item.severity, item.location ?? '', item.evidence ?? ''].map(value => `"${String(value).replaceAll('"', '""')}"`).join(','))].join('\n')
+    content = ['title,severity,location,evidence', ...findings.map(item => [item.title ?? item.type, item.severity, item.location ?? '', item.evidence ?? ''].map(value => `"${String(value).replace(/"/g, '""')}"`).join(','))].join('\n')
     mime = 'text/csv'
   }
   if (format === 'pdf') {
     const lines = [`VibePen scan report`, `Target: ${report.target}`, `Risk score: ${report.risk_score}`, '', ...findings.map(item => `${item.severity.toUpperCase()}: ${item.title ?? item.type}`)]
-    const escapePdf = (value: string) => value.replaceAll('\\', '\\\\').replaceAll('(', '\\(').replaceAll(')', '\\)')
+    const escapePdf = (value: string) => value.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)')
     const stream = `BT /F1 12 Tf 50 760 Td ${lines.map(line => `(${escapePdf(line)}) Tj 0 -18 Td`).join(' ')} ET`
     const objects = [`<< /Type /Catalog /Pages 2 0 R >>`, `<< /Type /Pages /Kids [3 0 R] /Count 1 >>`, `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>`, `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`, `<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>`]
     let pdf = '%PDF-1.4\n'
@@ -198,28 +313,53 @@ function DownloadMenu({ report }: { report: ScanReport }) {
   </select>
 }
 
-function ReportView({ report, findingStates, onFindingState }: { report: ScanReport; findingStates?: Record<string, FindingState>; onFindingState?: (id: string, state: FindingState) => void }) {
+export function ReportView({ report, findingStates, onFindingState }: { report: ScanReport; findingStates?: Record<string, FindingState>; onFindingState?: (id: string, state: FindingState) => void }) {
   const mapped = mapReport(report)
+  const isZipScan = report.scan_type === 'ZIP'
   const [expanded, setExpanded] = useState<string[]>([])
   const [expandedChecks, setExpandedChecks] = useState<string[]>([])
-  const [openSections, setOpenSections] = useState<Array<'passed' | 'skipped'>>([])
   const findings = mapped.findings.map(finding => ({ ...finding, state: findingStates?.[finding.id] ?? finding.state }))
   const checks = mapped.checks
   const sortedChecks = [...checks].sort((a, b) => statusOrder[a.status] - statusOrder[b.status])
   const sortedFindings = [...findings].sort((a, b) => statusOrder[a.severity] - statusOrder[b.severity])
   const passed = checks.filter(check => check.status === 'passed')
   const skipped = checks.filter(check => check.status === 'skipped')
-  const applicable = checks.filter(check => !['skipped', 'na'].includes(check.status))
+  const failed = checks.filter(check => check.status === 'error')
+  const completionLabel = report.scan_status === 'complete'
+    ? 'complete'
+    : report.scan_status === 'partial'
+      ? 'partially complete'
+      : report.scan_status === 'failed'
+        ? 'failed'
+        : 'report'
+  const summaryText = isZipScan
+    ? `Static rules analyzed ${report.analysis_summary?.files_scanned ?? 'an unknown number of'} files; ${report.analysis_summary?.files_not_scanned ?? 'an unknown number of'} files were not scanned. Git history is not analyzed.`
+    : report.scan_summary
+      ? `${report.scan_summary.checks_completed} checks completed, ${report.scan_summary.checks_failed} failed, ${report.scan_summary.checks_skipped} skipped.`
+      : 'Per-check execution details are unavailable in this report.'
+  const emptyFindingsMessage = report.scan_status === 'failed'
+    ? 'No findings are available because the scan did not complete.'
+    : report.scan_status === 'partial'
+      ? 'No findings were reported by completed checks; one or more checks failed or were skipped.'
+      : report.scan_status === 'complete'
+        ? 'No findings were reported by the checks that completed.'
+        : 'This report does not include enough scanner status information to determine its coverage.'
   const toggle = (id: string) => setExpanded(current => current.includes(id) ? current.filter(item => item !== id) : [...current, id])
   return <section className="template-report">
     <section className="template-summary">
-      <div className="template-summary-heading"><span className="template-summary-icon">✦</span><div><h2>Scan complete</h2><p>{applicable.length} of {applicable.length} applicable checks completed · {skipped.length} skipped.</p></div><DownloadMenu report={report} /></div>
-      <div className="template-summary-cards"><div className="critical"><b>⚠ Things to fix</b><strong>{findings.length} Findings</strong><small>Risk score {report.risk_score}</small></div><div className="passed"><b>✓ Passed cleanly</b><strong>{passed.length} Checks</strong><small>No issues detected in completed checks.</small></div><div className="skipped"><b>› Skipped checks</b><strong>{skipped.length} Skipped</strong><small>Requires credentials or setup.</small></div></div>
+      <div className="template-summary-heading"><span className="template-summary-icon">✦</span><div><h2>{isZipScan ? `Source scan ${completionLabel}` : `Scan ${completionLabel}`}</h2><p>{summaryText}</p></div><DownloadMenu report={report} /></div>
+      <div className="template-summary-cards">
+        <div className="critical"><b>⚠ Things to fix</b><strong>{findings.length} Findings</strong><small>Risk score {report.risk_score}</small></div>
+        {isZipScan
+          ? <><div className="passed"><b>▣ Files analyzed</b><strong>{report.analysis_summary?.files_scanned ?? 'Unavailable'}</strong><small>Files evaluated by static rules.</small></div><div className="skipped"><b>› Files not scanned</b><strong>{report.analysis_summary?.files_not_scanned ?? 'Unavailable'}</strong><small>Includes excluded files and Git metadata.</small></div></>
+          : <><div className="passed"><b>✓ Passed cleanly</b><strong>{passed.length} Checks</strong><small>No issue detected by these checks.</small></div><div className="skipped"><b>› Check failures</b><strong>{failed.length} Failed</strong><small>Results are incomplete where a check failed.</small></div><div className="skipped"><b>› Skipped checks</b><strong>{skipped.length} Skipped</strong><small>Credentials or setup may be required.</small></div></>}
+      </div>
     </section>
     {report.network_info && <section className="template-network"><div><div className="template-section-label">HOST DISCOVERY</div><h2>Host and port discovery</h2><p>{report.network_info.scanner ?? 'Network scanner'}</p></div><strong>{report.network_info.ip_address ?? 'IP unresolved'}</strong><div className="template-network-stats"><span><b>Host</b>{report.network_info.hostname ?? 'Unknown'}</span><span><b>Scope</b>{report.network_info.is_local ? 'Local sandbox' : 'External host'}</span><span><b>Open ports</b>{report.network_info.open_ports?.length ?? 0}</span></div></section>}
-    <section className="template-coverage template-coverage-card"><div className="template-section-label">SECURITY CHECK COVERAGE</div><h2>Security check coverage</h2><p>Click each box to expand its detail.</p><div className="template-check-bar">{sortedChecks.map(check => <button key={check.id} className={check.status} title={check.label} aria-label={`Open ${check.label}`} onClick={() => setExpandedChecks(current => current.includes(check.id) ? current.filter(id => id !== check.id) : [...current, check.id])} />)}</div><div className="template-check-legend">{(['passed', 'critical', 'high', 'medium', 'low', 'skipped', 'na'] as CheckStatus[]).map(name => <span key={name}><i className={name} /><label>{name} <b>{checks.filter(check => check.status === name).length}</b></label></span>)}</div>{expandedChecks.map(id => { const check = checks.find(item => item.id === id); return check && <div className="template-check-detail" key={id}><strong>v {check.label}</strong><span>{check.detail}</span></div> })}</section>
-    <section className="template-original-section"><h2>⚑ Security findings ({findings.length})</h2><div className="template-original-list">{sortedFindings.map(finding => { const open = expanded.includes(finding.id); return <div key={finding.id}><button className="template-original-row" aria-expanded={open} onClick={() => toggle(finding.id)}><span className={open ? 'is-expanded' : ''}>›</span><strong>{finding.label}</strong>{finding.state && finding.state !== 'open' && <em className="finding-state">{finding.state.replace('_', ' ')}</em>}<i className={finding.severity} /></button>{open && <div className="template-finding-detail"><p>{finding.summary}</p><small>EVIDENCE</small><pre>{finding.evidence}</pre><small>RECOMMENDED ACTION</small><p>{finding.recommendation}</p><footer><span>LOCATION <code>{finding.location}</code></span><span>CONFIDENCE <code>{finding.confidence}%</code></span></footer><div className="finding-actions"><button onClick={() => onFindingState?.(finding.id, 'false_positive')}>Mark false positive</button><button onClick={() => onFindingState?.(finding.id, 'resolved')}>Mark resolved</button></div></div>}</div> })}</div></section>
-    <section className="template-original-section template-validations"><h2>✓ Passed &amp; skipped validations <small>Automated checks</small></h2>{(['passed', 'skipped'] as const).map(section => <div key={section}><button className="template-collapse" aria-expanded={openSections.includes(section)} onClick={() => setOpenSections(current => current.includes(section) ? current.filter(item => item !== section) : [...current, section])}><span><i className={openSections.includes(section) ? 'is-expanded' : ''}>›</i> {section[0].toUpperCase() + section.slice(1)} checks</span><b>{section === 'passed' ? passed.length : skipped.length}</b></button>{openSections.includes(section) && (section === 'passed' ? passed : skipped).map(check => <div className="template-skipped-row" key={check.id}><strong>{check.label}</strong><span>{check.detail}</span></div>)}</div>)}</section>
+    {!isZipScan && report.browser_observations && <section className="template-original-section template-browser-observations"><div className="template-section-label">BROWSER INSPECTION</div><h2>Inspected pages and resources</h2><p>{report.browser_observations.pages.filter(page => page.status === 'inspected').length} of {report.browser_observations.pages.length} pages inspected · {report.browser_observations.links_inspected} in-scope links · {report.browser_observations.forms_inspected} forms · {report.browser_observations.scripts_inspected} of {report.browser_observations.scripts_discovered} scripts inspected · {report.browser_observations.api_observations.length} API observations</p>{report.browser_observations.out_of_scope_requests_blocked > 0 && <p role="status">{report.browser_observations.out_of_scope_requests_blocked} out-of-scope requests were blocked.</p>}{report.browser_observations.pages.map((page, index) => <div className={page.status === 'error' ? 'template-skipped-row' : 'template-check-detail'} key={`${page.url}-${index}`}><strong>{page.status === 'inspected' ? 'Inspected' : 'Incomplete'}</strong><span>{page.url}{page.detail ? ` · ${page.detail}` : ''}</span></div>)}{report.browser_observations.api_observations.map((observation, index) => <div className="template-check-detail" key={`${observation.method}-${observation.url}-${index}`}><strong>{observation.method} · HTTP {observation.status ?? 'unknown'}</strong><span>{observation.url}</span></div>)}{(report.browser_observations.resource_limit_reached || report.browser_observations.link_limit_reached || report.browser_observations.page_limit_reached || report.browser_observations.secret_scan_incomplete) && <p role="alert">Browser inspection reached a limit or left pages/scripts unchecked; see check failures for coverage details.</p>}</section>}
+    {!isZipScan && <section className="template-coverage template-coverage-card"><div className="template-section-label">SECURITY CHECK COVERAGE</div><h2>Security check coverage</h2><p>Only checks reported by scanners are shown; this is not comprehensive security coverage.</p>{checks.length ? <><div className="template-check-bar">{sortedChecks.map(check => <button key={check.id} className={check.status} title={check.label} aria-label={`Open ${check.label}`} onClick={() => setExpandedChecks(current => current.includes(check.id) ? current.filter(id => id !== check.id) : [...current, check.id])} />)}</div><div className="template-check-legend">{(['error', 'finding', 'passed', 'skipped', 'na'] as CheckStatus[]).map(name => <span key={name}><i className={name} /><label>{name} <b>{checks.filter(check => check.status === name).length}</b></label></span>)}</div>{expandedChecks.map(id => { const check = checks.find(item => item.id === id); return check && <div className="template-check-detail" key={id}><strong>{check.label} · {check.status}</strong><span>{check.detail}</span></div> })}</> : <p role="status">Per-check coverage is unavailable for this report.</p>}</section>}
+    {report.scanner_errors?.length ? <section className="template-original-section template-scanner-errors" role="alert"><h2>Scanner errors</h2>{report.scanner_errors.map((error, index) => <div className="template-skipped-row" key={`${error.scanner}-${error.check}-${index}`}><strong>{error.scanner}: {error.check}</strong><span>{error.message}</span></div>)}</section> : null}
+    <section className="template-original-section"><h2>⚑ Security findings ({findings.length})</h2><div className="template-original-list">{findings.length === 0 ? <p>{emptyFindingsMessage}</p> : sortedFindings.map(finding => { const open = expanded.includes(finding.id); return <div key={finding.id}><button className="template-original-row" aria-expanded={open} onClick={() => toggle(finding.id)}><span className={open ? 'is-expanded' : ''}>›</span><strong>{finding.label}</strong>{finding.state && finding.state !== 'open' && <em className="finding-state">{finding.state.replace('_', ' ')}</em>}<i className={finding.severity} /></button>{open && <div className="template-finding-detail"><p>{finding.summary}</p><small>EVIDENCE</small><pre>{finding.evidence}</pre><small>RECOMMENDED ACTION</small><p>{finding.recommendation}</p><footer>{finding.source && <span>SCANNER <code>{finding.source}</code></span>}<span>LOCATION <code>{finding.location}</code></span><span>CONFIDENCE <code>{finding.confidence}%</code></span></footer><div className="finding-actions"><button onClick={() => onFindingState?.(finding.id, 'false_positive')}>Mark false positive</button><button onClick={() => onFindingState?.(finding.id, 'resolved')}>Mark resolved</button></div></div>}</div> })}</div></section>
   </section>
 }
 
@@ -374,11 +514,10 @@ function SettingsPage() {
   const [speed, setSpeed] = useState('normal')
   const [emailNotifications, setEmailNotifications] = useState(false)
   const [criticalOnly, setCriticalOnly] = useState(false)
-  const [retention, setRetention] = useState('never')
   const [replaceA, setReplaceA] = useState(false); const [replaceB, setReplaceB] = useState(false)
   const [modal, setModal] = useState<'history' | 'account' | null>(null)
   const [saved, setSaved] = useState('')
-  const save = (message: string) => { localStorage.setItem('vibepen-settings', JSON.stringify({ credentials, reportFormat, speed, emailNotifications, criticalOnly, retention })); setSaved(message); window.setTimeout(() => setSaved(''), 2200) }
+  const save = (message: string) => { localStorage.setItem('vibepen-settings', JSON.stringify({ credentials, reportFormat, speed, emailNotifications, criticalOnly })); setSaved(message); window.setTimeout(() => setSaved(''), 2200) }
   async function exportData() {
     const response = await fetch('/api/history/all')
     const data = response.ok ? await response.json() : { history: [] }
@@ -390,7 +529,7 @@ function SettingsPage() {
   }
   function deleteAccount() { localStorage.clear(); navigate('/login') }
   const Card = ({ id, title, description, children, disabled = false, danger = false }: { id: string; title: string; description?: string; children: ReactNode; disabled?: boolean; danger?: boolean }) => <section id={id} className={`settings-card ${disabled ? 'is-disabled' : ''} ${danger ? 'is-danger' : ''}`} aria-disabled={disabled}><div className="settings-card-heading"><div><h2>{title}</h2>{description && <p>{description}</p>}</div>{!disabled && <button className="settings-save" onClick={() => save(`${title} saved.`)}>Save</button>}</div>{children}</section>
-  return <main className="template-home"><TopNav /><section className="template-body template-page settings-page"><div className="settings-heading"><div><div className="template-section-label">ACCOUNT</div><h1>Settings</h1><p>Manage your profile, scan preferences, and data.</p></div>{saved && <span className="settings-saved">[ok] {saved}</span>}</div><div className="settings-layout"><aside className="settings-sidebar"><strong>Settings</strong>{[['profile', 'Profile'], ['defaults', 'Scan defaults'], ['domains', 'Verified domains'], ['notifications', 'Notifications'], ['privacy', 'Data & privacy'], ['danger', 'Danger zone']].map(([id, label]) => <a key={id} href={`#${id}`}>{label}</a>)}</aside><div className="settings-content"><Card id="profile" title="Profile" description={guest ? 'Sign in to save your scans and settings.' : 'Your account details and password.'} disabled={false}>{guest ? <button className="settings-primary" onClick={() => navigate('/login')}>Sign in to save your scans</button> : <><label>Name<input value={user.name ?? 'VibePen user'} readOnly /></label><label>Email<input value={user.email} readOnly /></label><div className="settings-divider" /><h3>Change password</h3><div className="settings-form-grid"><input type="password" placeholder="Current password" /><input type="password" placeholder="New password" /><input type="password" placeholder="Confirm new password" /></div><button className="settings-secondary">Change password</button><button className="settings-danger-button" onClick={() => { void fetch('/api/auth/logout', { method: 'POST' }).finally(() => { localStorage.removeItem('vibepen-user'); navigate('/login') }) }}>Sign out</button></>}</Card><Card id="defaults" title="Scan defaults" description="Credentials are used only for authorized test accounts." disabled={guest}><div className="credential-grid">{[['User A', 'userA'], ['User B', 'userB']].map(([label, key]) => <div className="credential-slot" key={key}><h3>{label}</h3><input placeholder="Username or email" value={credentials[key as 'userA' | 'userB']} onChange={event => setCredentials(current => ({ ...current, [key]: event.target.value }))} /><div className="password-row"><input type="password" readOnly={!((key === 'userA' ? replaceA : replaceB))} placeholder={(key === 'userA' ? replaceA : replaceB) ? 'Enter password' : '************'} /><button onClick={() => key === 'userA' ? setReplaceA(true) : setReplaceB(true)}>{(key === 'userA' ? replaceA : replaceB) ? 'Cancel' : 'Replace'}</button></div></div>)}</div><label className="settings-toggle-row"><input type="checkbox" checked={credentials.useByDefault} onChange={event => setCredentials(current => ({ ...current, useByDefault: event.target.checked }))} /><span><strong>Use these credentials by default</strong><small>Unlocks the privilege escalation check. Use only test accounts you own.</small></span></label><div className="settings-form-grid"><label>Default report format<select value={reportFormat} onChange={event => setReportFormat(event.target.value)}><option value="pdf">PDF</option><option value="json">JSON</option><option value="md">Markdown</option><option value="csv">CSV</option></select></label><label>Request speed<select value={speed} onChange={event => setSpeed(event.target.value)}><option value="gentle">Gentle</option><option value="normal">Normal</option></select></label></div></Card><Card id="domains" title="Verified domains" description="Domains approved for scanning."><div className="settings-domain-summary"><strong>{domains.length}</strong><span>verified domain{domains.length === 1 ? '' : 's'}</span><a href="/domains" onClick={event => { event.preventDefault(); navigate('/domains') }}>Manage</a></div>{domains.slice(0, 3).map(domain => <div className="settings-domain-row" key={domain}><span>{domain}</span><b>Active</b></div>)}</Card><Card id="notifications" title="Notifications" description="Choose when VibePen should notify you." disabled={guest}><label className="settings-toggle-row"><input type="checkbox" checked={emailNotifications} onChange={event => setEmailNotifications(event.target.checked)} /><span><strong>Email me when a scan finishes</strong><small>Receive a summary after each completed scan.</small></span></label><label className={`settings-toggle-row nested ${!emailNotifications ? 'is-disabled' : ''}`}><input type="checkbox" checked={criticalOnly} disabled={!emailNotifications} onChange={event => setCriticalOnly(event.target.checked)} /><span><strong>Only for critical findings</strong><small>Skip notifications for scans without critical issues.</small></span></label></Card><Card id="privacy" title="Data & privacy" description="Control how long your scan results are kept." disabled={guest}><label>Auto-delete scan results after<select value={retention} onChange={event => setRetention(event.target.value)}><option value="30">30 days</option><option value="90">90 days</option><option value="180">180 days</option><option value="never">Never</option></select></label><div className="settings-action-row"><button className="settings-secondary" onClick={() => void exportData()}>Export my data</button><button className="settings-danger-button" onClick={() => setModal('history')}>Delete all scan history</button></div></Card><Card id="danger" title="Danger zone" description="These actions cannot be undone." disabled={guest} danger><p>Delete your account and permanently remove all scans and verified domains.</p><button className="settings-danger-button" onClick={() => setModal('account')}>Delete account</button></Card></div></div></section>{modal && <div className="settings-modal-backdrop"><div className="settings-modal"><h2>{modal === 'history' ? 'Delete all scan history?' : 'Delete account?'}</h2><p>{modal === 'history' ? 'Every saved scan report will be permanently removed.' : 'All scans and verified domains will be removed. This cannot be undone.'}</p>{modal === 'account' && <input id="delete-confirmation" placeholder="Type DELETE to confirm" />}</div><div className="settings-modal-actions"><button className="settings-secondary" onClick={() => setModal(null)}>Cancel</button><button className="settings-danger-button" onClick={() => { if (modal === 'history') void deleteHistory(); else if ((document.getElementById('delete-confirmation') as HTMLInputElement)?.value === 'DELETE') deleteAccount() }}>{modal === 'history' ? 'Delete history' : 'Delete account'}</button></div></div>}</main>
+  return <main className="template-home"><TopNav /><section className="template-body template-page settings-page"><div className="settings-heading"><div><div className="template-section-label">ACCOUNT</div><h1>Settings</h1><p>Manage your profile, scan preferences, and data.</p></div>{saved && <span className="settings-saved">[ok] {saved}</span>}</div><div className="settings-layout"><aside className="settings-sidebar"><strong>Settings</strong>{[['profile', 'Profile'], ['defaults', 'Scan defaults'], ['domains', 'Verified domains'], ['notifications', 'Notifications'], ['privacy', 'Data & privacy'], ['danger', 'Danger zone']].map(([id, label]) => <a key={id} href={`#${id}`}>{label}</a>)}</aside><div className="settings-content"><Card id="profile" title="Profile" description={guest ? 'Sign in to save your scans and settings.' : 'Your account details and password.'} disabled={false}>{guest ? <button className="settings-primary" onClick={() => navigate('/login')}>Sign in to save your scans</button> : <><label>Name<input value={user.name ?? 'VibePen user'} readOnly /></label><label>Email<input value={user.email} readOnly /></label><div className="settings-divider" /><h3>Change password</h3><div className="settings-form-grid"><input type="password" placeholder="Current password" /><input type="password" placeholder="New password" /><input type="password" placeholder="Confirm new password" /></div><button className="settings-secondary">Change password</button><button className="settings-danger-button" onClick={() => { void fetch('/api/auth/logout', { method: 'POST' }).finally(() => { localStorage.removeItem('vibepen-user'); navigate('/login') }) }}>Sign out</button></>}</Card><Card id="defaults" title="Scan defaults" description="Credentials are used only for authorized test accounts." disabled={guest}><div className="credential-grid">{[['User A', 'userA'], ['User B', 'userB']].map(([label, key]) => <div className="credential-slot" key={key}><h3>{label}</h3><input placeholder="Username or email" value={credentials[key as 'userA' | 'userB']} onChange={event => setCredentials(current => ({ ...current, [key]: event.target.value }))} /><div className="password-row"><input type="password" readOnly={!((key === 'userA' ? replaceA : replaceB))} placeholder={(key === 'userA' ? replaceA : replaceB) ? 'Enter password' : '************'} /><button onClick={() => key === 'userA' ? setReplaceA(true) : setReplaceB(true)}>{(key === 'userA' ? replaceA : replaceB) ? 'Cancel' : 'Replace'}</button></div></div>)}</div><label className="settings-toggle-row"><input type="checkbox" checked={credentials.useByDefault} onChange={event => setCredentials(current => ({ ...current, useByDefault: event.target.checked }))} /><span><strong>Use these credentials by default</strong><small>Unlocks the privilege escalation check. Use only test accounts you own.</small></span></label><div className="settings-form-grid"><label>Default report format<select value={reportFormat} onChange={event => setReportFormat(event.target.value)}><option value="pdf">PDF</option><option value="json">JSON</option><option value="md">Markdown</option><option value="csv">CSV</option></select></label><label>Request speed<select value={speed} onChange={event => setSpeed(event.target.value)}><option value="gentle">Gentle</option><option value="normal">Normal</option></select></label></div></Card><Card id="domains" title="Verified domains" description="Domains approved for scanning."><div className="settings-domain-summary"><strong>{domains.length}</strong><span>verified domain{domains.length === 1 ? '' : 's'}</span><a href="/domains" onClick={event => { event.preventDefault(); navigate('/domains') }}>Manage</a></div>{domains.slice(0, 3).map(domain => <div className="settings-domain-row" key={domain}><span>{domain}</span><b>Active</b></div>)}</Card><Card id="notifications" title="Notifications" description="Choose when VibePen should notify you." disabled={guest}><label className="settings-toggle-row"><input type="checkbox" checked={emailNotifications} onChange={event => setEmailNotifications(event.target.checked)} /><span><strong>Email me when a scan finishes</strong><small>Receive a summary after each completed scan.</small></span></label><label className={`settings-toggle-row nested ${!emailNotifications ? 'is-disabled' : ''}`}><input type="checkbox" checked={criticalOnly} disabled={!emailNotifications} onChange={event => setCriticalOnly(event.target.checked)} /><span><strong>Only for critical findings</strong><small>Skip notifications for scans without critical issues.</small></span></label></Card><Card id="privacy" title="Data & privacy" description="Export or manually delete your saved scan reports." disabled={guest}><div className="settings-action-row"><button className="settings-secondary" onClick={() => void exportData()}>Export my data</button><button className="settings-danger-button" onClick={() => setModal('history')}>Delete all scan history</button></div></Card><Card id="danger" title="Danger zone" description="These actions cannot be undone." disabled={guest} danger><p>Delete your account and permanently remove all scans and verified domains.</p><button className="settings-danger-button" onClick={() => setModal('account')}>Delete account</button></Card></div></div></section>{modal && <div className="settings-modal-backdrop"><div className="settings-modal"><h2>{modal === 'history' ? 'Delete all scan history?' : 'Delete account?'}</h2><p>{modal === 'history' ? 'Every saved scan report will be permanently removed.' : 'All scans and verified domains will be removed. This cannot be undone.'}</p>{modal === 'account' && <input id="delete-confirmation" placeholder="Type DELETE to confirm" />}</div><div className="settings-modal-actions"><button className="settings-secondary" onClick={() => setModal(null)}>Cancel</button><button className="settings-danger-button" onClick={() => { if (modal === 'history') void deleteHistory(); else if ((document.getElementById('delete-confirmation') as HTMLInputElement)?.value === 'DELETE') deleteAccount() }}>{modal === 'history' ? 'Delete history' : 'Delete account'}</button></div></div>}</main>
 }
 
 function DomainsPage() {
@@ -448,33 +587,132 @@ export default function TemplateHome() {
   const [target, setTarget] = useState(new URLSearchParams(window.location.search).get('rescan') ?? 'http://localhost:3000')
   const [status, setStatus] = useState('Ready to scan'); const [scanning, setScanning] = useState(false)
   const [progress, setProgress] = useState(0); const [currentCheck, setCurrentCheck] = useState('')
-  const [report, setReport] = useState<ScanReport>({ target, risk_score: 0, findings: [] })
+  const [report, setReport] = useState<ScanReport | null>(null)
   const [history, setHistory] = useState<HistoryEntry[]>([]); const [uploadedFile, setUploadedFile] = useState('')
+  const [uploadError, setUploadError] = useState('')
+  const [scanError, setScanError] = useState('')
   const [verified, setVerified] = useState(false); const [findingStates, setFindingStates] = useState<Record<string, FindingState>>({})
   const [guestBanner, setGuestBanner] = useState(false)
   const sandbox = isSandboxDomain(target)
   useEffect(() => { const listener = () => setPath(window.location.pathname); window.addEventListener('popstate', listener); return () => window.removeEventListener('popstate', listener) }, [])
   async function loadHistory() {
-    if (!currentUser()?.email) { setHistory(guestHistory()); return }
-    const response = await fetch('/api/history/all')
-    if (response.ok) {
-      const data = await response.json() as { history?: HistoryEntry[] }
-      setHistory(data.history ?? [])
-      return
+    const result = await loadHistoryForUser(currentUser())
+    if (result.kind === 'error') return
+    if (result.kind === 'unauthenticated') {
+      localStorage.removeItem('vibepen-user')
+      setGuestBanner(true)
     }
-    const fallback = await fetch(`/api/history?target=${encodeURIComponent(target)}`)
-    if (fallback.ok) {
-      const data = await fallback.json() as { history?: HistoryEntry[] }
-      setHistory(data.history ?? [])
-    }
+    setHistory(result.history)
   }
   useEffect(() => { void loadHistory() }, [])
   useEffect(() => { if (path.startsWith('/scans/')) { const scanId = path.split('/')[2]; const local = guestHistory().find(entry => entry.id === scanId); if (local?.report) { setReport(local.report); return } void fetch(`/api/history/${scanId}`).then(response => response.ok ? response.json() : null).then(data => data && setReport(data)) } }, [path])
   const [myDomains, setMyDomains] = useState<DomainRecord[]>([])
   useEffect(() => { if (!currentUser()?.email) { setMyDomains([]); return } void fetchDomains().then(list => { if (list) setMyDomains(list) }) }, [path])
   useEffect(() => { setVerified(isSandboxDomain(target) || isVerifiedHost(myDomains, target)) }, [target, myDomains])
-  async function runScan(event: FormEvent) { event.preventDefault(); if (scanning || !target.trim() || !verified) return; setScanning(true); setProgress(5); setStatus('Scanning target...'); const checks = ['Resolving target', 'Checking headers', 'Testing authentication', 'Reviewing injection points', 'Building report']; let timer = 0; const interval = window.setInterval(() => { timer = Math.min(timer + 1, checks.length - 1); setProgress(Math.min(90, (timer + 1) * 18)); setCurrentCheck(checks[timer]) }, 500); try { const response = await fetch(`/api/scan?target=${encodeURIComponent(target.trim().replace(/\/$/, ''))}`); if (response.status === 403) throw new Error('Verify this domain on the Verified domains page before scanning it.'); if (!response.ok) throw new Error('The scan could not complete.'); const data = await response.json() as ScanReport; setReport(data); setProgress(100); setStatus('Scan complete'); if (!currentUser()?.email) { saveGuestReport(data); setGuestBanner(true) } await loadHistory() } catch (error) { setStatus(error instanceof Error ? error.message : 'Scan failed') } finally { window.clearInterval(interval); setScanning(false) } }
-  async function chooseArchive(event: ChangeEvent<HTMLInputElement>) { const file = event.target.files?.[0]; if (!file) return; setUploadedFile(file.name); setScanning(true); setStatus(`Analyzing ${file.name}...`); const formData = new FormData(); formData.append('file', file); try { const response = await fetch('/api/scan/upload', { method: 'POST', body: formData }); if (!response.ok) throw new Error('The source scan could not complete.'); const data = await response.json() as ScanReport; setReport(data); setStatus('Scan complete'); if (!currentUser()?.email) { saveGuestReport(data); setGuestBanner(true) } await loadHistory() } catch (error) { setStatus(error instanceof Error ? error.message : 'Source scan failed') } finally { setScanning(false); event.target.value = '' } }
+  async function runScan(event: FormEvent) {
+    event.preventDefault()
+    if (scanning || !target.trim() || !verified) return
+    setReport(null)
+    setScanError('')
+    setUploadError('')
+    setScanning(true)
+    setProgress(5)
+    setStatus('Scanning target...')
+    const checks = ['Resolving target', 'Checking headers', 'Testing authentication', 'Reviewing injection points', 'Building report']
+    let timer = 0
+    const interval = window.setInterval(() => {
+      timer = Math.min(timer + 1, checks.length - 1)
+      setProgress(Math.min(90, (timer + 1) * 18))
+      setCurrentCheck(checks[timer])
+    }, 500)
+    try {
+      const response = await fetch(`/api/scan?target=${encodeURIComponent(target.trim().replace(/\/$/, ''))}`, { method: 'POST' })
+      const body = await response.json().catch(() => ({})) as {
+        detail?: unknown
+        error?: unknown
+      } & Partial<ScanReport>
+      if (!response.ok || body.error || body.detail) {
+        const message = response.status === 403
+          ? 'Verify this domain on the Verified domains page before scanning it.'
+          : typeof body.detail === 'string'
+            ? body.detail
+            : typeof body.error === 'string'
+              ? body.error
+            : 'The scan could not complete.'
+        throw new Error(message)
+      }
+      if (!Array.isArray(body.findings) || typeof body.risk_score !== 'number') {
+        throw new Error('The scan returned an invalid report.')
+      }
+      const data = body as ScanReport
+      setReport(data)
+      setProgress(100)
+      setStatus(data.scan_status === 'failed'
+        ? 'Scan failed; see scanner errors.'
+        : data.scan_status === 'partial'
+          ? 'Scan partially complete.'
+          : data.scan_status === 'complete'
+            ? 'Scan complete.'
+            : 'Scan report loaded; coverage details unavailable.')
+      if (!currentUser()?.email && data.scan_status !== 'failed') {
+        saveGuestReport(data)
+        setGuestBanner(true)
+      }
+      await loadHistory()
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Scan failed'
+      setScanError(message)
+      setStatus(message)
+      setProgress(0)
+    } finally {
+      window.clearInterval(interval)
+      setScanning(false)
+      setCurrentCheck('')
+    }
+  }
+  async function chooseArchive(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0]
+    if (!file) return
+    setUploadedFile(file.name)
+    setReport(null)
+    setScanError('')
+    setUploadError('')
+    setScanning(true)
+    setProgress(5)
+    setCurrentCheck('Preparing source scan')
+    setStatus(`Analyzing ${file.name}...`)
+    const formData = new FormData()
+    formData.append('file', file)
+    try {
+      const response = await fetch('/api/scan/upload', { method: 'POST', body: formData })
+      const data = await readUploadScanReport(response)
+      setReport(data)
+      setProgress(100)
+      setStatus(
+  data.scan_status === 'failed'
+    ? 'Source scan failed; see scanner errors.'
+    : data.scan_status === 'partial'
+      ? 'Source scan partially complete.'
+      : data.scan_status === 'complete'
+        ? 'Source scan complete.'
+        : 'Source scan report loaded; coverage details unavailable.',
+)
+      if (!currentUser()?.email) {
+        saveGuestReport(data)
+        setGuestBanner(true)
+      }
+      await loadHistory()
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Source scan failed'
+      setUploadError(message)
+      setStatus(message)
+      setProgress(0)
+    } finally {
+      setScanning(false)
+      setCurrentCheck('')
+      event.target.value = ''
+    }
+  }
   if (path === '/verify-email') return <VerifyEmailPage />
   if (path === '/login') return <AuthPage />
   if (path === '/signup') return <AuthPage initialSignup />
@@ -482,6 +720,6 @@ export default function TemplateHome() {
   if (path === '/history') return <HistoryPage entries={history} onReload={() => void loadHistory()} guest={!currentUser()?.email} />
   if (path === '/domains') return <DomainsPage />
   if (path === '/settings') return <SettingsPage />
-  if (path.startsWith('/scans/')) return <main className="template-home"><TopNav /><section className="template-body template-page"><div className="template-section-label">PAST SCAN REPORT</div><h1>{report.target}</h1><p>{report.scanned_at ? new Date(report.scanned_at).toLocaleString() : 'Archived run'}</p><ReportView report={report} findingStates={findingStates} /></section></main>
-  return <main className="template-home"><TopNav /><section className="template-hero"><div className="template-hero-shade" /><div className="template-hero-copy"><p>WEB SECURITY / CONTINUOUS VISIBILITY</p><h1>VibePen</h1><span>Your web security scanner</span><p className="template-hero-description">Discover exposed endpoints, weak configurations, and application vulnerabilities before they become incidents.</p><a className="template-down-arrow" href="#template-scanner">↓</a></div></section><section className="template-body" id="template-scanner">{guestBanner && !currentUser()?.email && <div className="guest-save-banner" role="status"><span>Sign in to save this report and keep your verified domains.</span><button aria-label="Dismiss sign-in reminder" onClick={() => setGuestBanner(false)}>×</button></div>}<form onSubmit={runScan}><div className="template-input"><span>↗</span><input value={target} onChange={event => setTarget(event.target.value)} disabled={scanning} /><button disabled={scanning || !verified}>{scanning ? 'Scanning...' : 'Run New Scan'}</button></div><div className={`domain-verification ${verified ? 'verified' : ''}`}><strong>{verified ? '✓ Domain verified' : 'Domain verification required'}</strong><span>{verified ? (sandbox ? 'Local sandbox target is trusted automatically.' : 'This target is approved for scanning.') : 'Verify this domain from the Verified domains page before starting a scan.'}</span>{!verified && <button type="button" onClick={() => navigate('/domains')}>Verify domain</button>}</div><div className="template-meta"><span>● {status}{scanning && ` - ${currentCheck} - ${progress}%`}</span></div><div className="template-progress" aria-label="Scan progress"><span style={{ width: `${progress}%` }} /></div><label className="template-upload"><span>↥</span><strong>Scan source code ZIP</strong><small>Upload a .zip for static analysis</small><input type="file" accept=".zip,application/zip" onChange={chooseArchive} /></label>{uploadedFile && <small className="template-uploaded">{uploadedFile}</small>}</form>{scanning && <div className="live-scan"><strong>Live scan in progress</strong><span>{currentCheck || 'Preparing checks'} - {progress}%</span></div>}<ReportView report={report} findingStates={findingStates} onFindingState={(id, state) => setFindingStates(current => ({ ...current, [id]: state }))} /><section className="template-original-section template-history" id="template-history"><h2>▦ Recent scan history {!currentUser()?.email && <small className="guest-history-note">Stored on this device</small>}<button onClick={() => navigate('/history')}>View all history →</button></h2><div className="template-history-head"><span>Timestamp</span><span>Scan type</span><span>Findings</span><span>Status</span></div>  {history.slice(0, 3).map(entry => <div className="template-history-row history-clickable" key={entry.id} onClick={() => entry.report ? setReport(entry.report) : navigate(`/scans/${entry.id}`)}><span>{new Date(entry.scanned_at).toLocaleString()}<small>{entry.target}</small></span><span>{entry.target_type ?? 'URL'}</span><span>{entry.total_findings ? Object.entries(entry.severity_counts ?? {}).map(([severity, count]) => `${count} ${severity}`).join(' · ') : 'No findings'}</span><b>Complete</b></div>)}</section></section></main>
+  if (path.startsWith('/scans/')) return <main className="template-home"><TopNav /><section className="template-body template-page"><div className="template-section-label">PAST SCAN REPORT</div>{report ? <><h1>{report.target}</h1><p>{report.scanned_at ? new Date(report.scanned_at).toLocaleString() : 'Archived run'}</p><ReportView report={report} findingStates={findingStates} /></> : <p role="status">Loading scan report...</p>}</section></main>
+  return <main className="template-home"><TopNav /><section className="template-hero"><div className="template-hero-shade" /><div className="template-hero-copy"><p>WEB SECURITY / CONTINUOUS VISIBILITY</p><h1>VibePen</h1><span>Your web security scanner</span><p className="template-hero-description">Discover exposed endpoints, weak configurations, and application vulnerabilities before they become incidents.</p><a className="template-down-arrow" href="#template-scanner">↓</a></div></section><section className="template-body" id="template-scanner">{guestBanner && !currentUser()?.email && <div className="guest-save-banner" role="status"><span>Sign in to save this report and keep your verified domains.</span><button aria-label="Dismiss sign-in reminder" onClick={() => setGuestBanner(false)}>×</button></div>}<form onSubmit={runScan}><div className="template-input"><span>↗</span><input value={target} onChange={event => setTarget(event.target.value)} disabled={scanning} /><button disabled={scanning || !verified}>{scanning ? 'Scanning...' : 'Run New Scan'}</button></div><div className={`domain-verification ${verified ? 'verified' : ''}`}><strong>{verified ? '✓ Domain verified' : 'Domain verification required'}</strong><span>{verified ? (sandbox ? 'Local sandbox target is trusted automatically.' : 'This target is approved for scanning.') : 'Verify this domain from the Verified domains page before starting a scan.'}</span>{!verified && <button type="button" onClick={() => navigate('/domains')}>Verify domain</button>}</div><div className="template-meta"><span>● {status}{scanning && ` - ${currentCheck} - ${progress}%`}</span></div><div className="template-progress" aria-label="Scan progress"><span style={{ width: `${progress}%` }} /></div><label className="template-upload"><span>↥</span><strong>Scan source code ZIP</strong><small>Upload a .zip for static analysis</small><input type="file" accept=".zip,application/zip" onChange={chooseArchive} /></label>{uploadedFile && <small className="template-uploaded">{uploadedFile}</small>}{uploadError && <p className="template-upload-error" role="alert">{uploadError}</p>}{scanError && <p className="template-upload-error" role="alert">{scanError}</p>}</form>{scanning && <div className="live-scan"><strong>Live scan in progress</strong><span>{currentCheck || 'Preparing checks'} - {progress}%</span></div>}{report ? <ReportView report={report} findingStates={findingStates} onFindingState={(id, state) => setFindingStates(current => ({ ...current, [id]: state }))} /> : !scanning && !uploadError && !scanError ? <p className="template-original-section" role="status">Run a scan or upload a ZIP to generate a report.</p> : null}<section className="template-original-section template-history" id="template-history"><h2>▦ Recent scan history {!currentUser()?.email && <small className="guest-history-note">Stored on this device</small>}<button onClick={() => navigate('/history')}>View all history →</button></h2><div className="template-history-head"><span>Timestamp</span><span>Scan type</span><span>Findings</span><span>Status</span></div>  {history.slice(0, 3).map(entry => <div className="template-history-row history-clickable" key={entry.id} onClick={() => entry.report ? setReport(entry.report) : navigate(`/scans/${entry.id}`)}><span>{new Date(entry.scanned_at).toLocaleString()}<small>{entry.target}</small></span><span>{entry.target_type ?? 'URL'}</span><span>{entry.total_findings ? Object.entries(entry.severity_counts ?? {}).map(([severity, count]) => `${count} ${severity}`).join(' · ') : 'No findings'}</span><b>{entry.report?.scan_status === 'partial' ? 'Partial' : entry.report?.scan_status === 'failed' ? 'Failed' : entry.report?.scan_status === 'complete' ? 'Complete' : 'Status unknown'}</b></div>)}</section></section></main>
 }

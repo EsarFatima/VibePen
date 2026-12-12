@@ -68,7 +68,7 @@ class VerificationTests(unittest.TestCase):
 
     def test_file_check_refuses_private_addresses(self):
         with mock.patch.object(verification.socket, "getaddrinfo", return_value=[(2, 1, 6, "", ("10.0.0.5", 0))]):
-            with mock.patch.object(verification.requests, "get") as get:
+            with mock.patch.object(verification, "safe_get") as get:
                 self.assertFalse(verification._check_file("internal.example.com", "abc"))
                 get.assert_not_called()
 
@@ -77,10 +77,28 @@ class VerificationTests(unittest.TestCase):
         good = mock.Mock(status_code=200, text="vibepen-verification=abc\n")
         bad = mock.Mock(status_code=200, text="vibepen-verification=zzz")
         with mock.patch.object(verification.socket, "getaddrinfo", return_value=public):
-            with mock.patch.object(verification.requests, "get", return_value=good):
+            with mock.patch.object(verification, "safe_get", return_value=good):
                 self.assertTrue(verification._check_file("example.com", "abc"))
-            with mock.patch.object(verification.requests, "get", return_value=bad):
+            with mock.patch.object(verification, "safe_get", return_value=bad):
                 self.assertFalse(verification._check_file("example.com", "abc"))
+
+    def test_dns_verification_does_not_make_http_requests(self):
+        record = verification.issue_challenge("example.com")
+        with mock.patch.object(verification, "_check_dns", return_value=True):
+            with mock.patch.object(verification, "safe_get") as get:
+                result = verification.verify_domain("example.com", "dns")
+        self.assertEqual(result["status"], "verified")
+        get.assert_not_called()
+
+    def test_file_http_request_is_blocked_if_dns_changes_to_private(self):
+        with mock.patch.object(verification, "_is_public_host", return_value=True):
+            with mock.patch(
+                "outbound_requests.socket.getaddrinfo",
+                return_value=[(2, 1, 6, "", ("10.0.0.5", 0))],
+            ):
+                with mock.patch("outbound_requests.socket.create_connection") as connect:
+                    self.assertFalse(verification._check_file("example.com", "abc"))
+        connect.assert_not_called()
 
 
 if __name__ == "__main__":

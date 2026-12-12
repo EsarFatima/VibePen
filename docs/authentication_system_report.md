@@ -119,8 +119,8 @@ All steps behaved as expected. Direct API checks were also done at `/docs` (regi
 - `APP_URL` defaults to `http://localhost:8443` and must be set to the real address when deployed.
 - SMTP is not configured yet, so confirmation emails only print in the backend terminal.
 
-**Not yet connected to accounts**
-- `/api/domains`, `/api/history` and `/api/scan` do not require a login, and records have no `user_id`. Domain verification is still global, and verified domains are still stored in `verified_domains.json` rather than the database.
+**Remaining account-related limitations**
+- History routes now require authentication and filter records by the current user's ID. Live scanning remains available to guests, while authenticated scans are saved under the owning account; domain ownership checks remain in place.
 - Settings "Delete account" only clears the browser. It does not delete the account on the server.
 - Forgot-password is still a simulated screen.
 

@@ -160,6 +160,7 @@ input:focus-visible {
 .template-upload small { color: var(--template-muted); font-size: 10px; }
 .template-upload input { position: absolute; width: 1px; height: 1px; opacity: 0; }
 .template-uploaded { display: block; margin-top: 8px; color: var(--template-muted); font: 10px 'JetBrains Mono', monospace; }
+.template-upload-error { max-width: 920px; margin: 10px 0 0; color: #f07b70; font-size: 12px; }
 .template-summary { max-width: 920px; margin-top: 24px; border: 1px solid rgba(160, 218, 255, .18); background: #071923; }
 .template-summary-heading { display: flex; gap: 12px; padding: 20px; border-bottom: 1px solid rgba(160, 218, 255, .16); }
 .template-summary-icon { color: var(--template-aqua); font-size: 22px; }
@@ -398,6 +399,9 @@ input:focus-visible {
   .auth-mobile-brand { display: inline-block; margin-bottom: 58px; font-size: 15px; }
   .auth-heading h1, .auth-success h1 { font-size: 34px; }
 }
+ .template-check-bar .error, .template-check-legend i.error { background: #73323b; }
+ .template-check-bar .finding, .template-check-legend i.finding { background: #704522; }
+ .template-scanner-errors { border-color: rgba(240, 123, 112, .55); }
 /* Auth is intentionally compact and guest-first: the scanner remains the primary experience. */
 .auth-page { display: block; min-height: 100vh; background: radial-gradient(circle at 18% 18%, rgba(16,55,70,.55), transparent 34%), radial-gradient(circle at 88% 78%, rgba(11,37,48,.8), transparent 38%), #041019; }
 .auth-form-panel { min-height: calc(100vh - 72px); box-sizing: border-box; padding: 48px 24px; background: linear-gradient(135deg, rgba(4,16,25,.5), rgba(7,25,35,.18)); }

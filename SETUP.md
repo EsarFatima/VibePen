@@ -60,12 +60,26 @@ source venv/bin/activate
 pip install -r requirements.txt
 ```
 
+The development launcher binds the frontend and backend to loopback only. For manual local HTTP development, explicitly disable the HTTPS-only session cookie in the backend shell:
+```powershell
+$env:VIBEPEN_COOKIE_SECURE = "false"
+```
+The `start.ps1` development launcher sets this for its loopback-only backend process and enables the localhost Juice Shop (`3000`) and DVWA (`8080`) sandbox targets. The sandbox exception is disabled by default; do not set `VIBEPEN_ALLOW_LOCAL_SANDBOX=true` in hosted deployments. Do not expose the HTTP development server on a shared network. Production uses secure cookies by default; keep `VIBEPEN_COOKIE_SECURE=true` (or leave it unset) behind HTTPS, and set `APP_URL` to the canonical frontend origin because scan POSTs validate the request Origin/Referer. Scan reports are stored in the database without application-level encryption; protect the database and backups with appropriate access controls and storage encryption.
+
+The settings page currently offers manual history export/deletion only; automatic report retention is not available.
+
 If `requirements.txt` doesn't exist yet or you added a new package, regenerate it and commit the update:
 ```powershell
 pip freeze > requirements.txt
 ```
 
 **Verify your interpreter in VS Code:** `Ctrl+Shift+P` → "Python: Select Interpreter" → choose the one inside `backend\venv`. Everyone must do this — VS Code sometimes defaults to a global Python install otherwise, which causes "module not found" errors even though `pip install` succeeded.
+
+To run the backend tests, install the development dependencies and run pytest from `backend\`:
+```powershell
+python -m pip install -r requirements-dev.txt
+python -m pytest -q
+```
 
 ## 5. Docker Sandbox Setup
 
@@ -108,6 +122,8 @@ After the one-time setup above, friends can use the repository scripts instead o
 3. Stop the backend and frontend terminal windows when finished. Stop Docker targets with `docker stop juice-shop dvwa`.
 
 The root `setup.bat` performs the Python virtual-environment/dependency setup and `npm install` once.
+
+ZIP uploads default to a 128 MiB compressed archive limit plus 2 MiB for multipart request overhead. The backend derives its request-body limit from those values; the Vite development proxy has no separate upload cap. Adjust `VIBEPEN_MAX_COMPRESSED_UPLOAD_BYTES` and `VIBEPEN_MAX_MULTIPART_OVERHEAD_BYTES` in the backend environment when needed. Extraction remains separately bounded by `VIBEPEN_MAX_ZIP_ENTRIES`, `VIBEPEN_MAX_EXTRACTED_FILES`, `VIBEPEN_MAX_UNCOMPRESSED_FILE_BYTES`, `VIBEPEN_MAX_TOTAL_UNCOMPRESSED_BYTES`, and `VIBEPEN_MAX_ZIP_EXPANSION_RATIO`. Any production reverse proxy must allow at least the backend request-body limit while retaining its own bounded limit.
 
 **Do not commit `node_modules/` or `venv/`** — these are already in `.gitignore`. If you accidentally commit them, tell the team immediately so we can clean the git history before it grows huge.
 

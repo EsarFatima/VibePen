@@ -53,10 +53,22 @@ def check_sql_injection_boolean(session: requests.Session, url: str, param: str,
 
 if __name__ == "__main__":
     from detector.dynamic.auth_session import login_dvwa, set_dvwa_security
+
     session = login_dvwa()
-    set_dvwa_security(session, "http://localhost:8080", "impossible")
-    print("Session security cookie:", session.cookies.get("security"))
-    url = "http://localhost:8080/vulnerabilities/sqli/"
-    extra = {"Submit": "Submit"}
-    print("Error-based:", check_sql_injection_error_based(session, url, "id", extra))
-    print("Boolean-based:", check_sql_injection_boolean(session, url, "id", extra))
+    try:
+        set_dvwa_security(session, "http://localhost:8080", "impossible")
+        print("Session security cookie:", session.cookies.get("security"))
+
+        url = "http://localhost:8080/vulnerabilities/sqli/"
+        extra = {"Submit": "Submit"}
+
+        print(
+            "Error-based:",
+            check_sql_injection_error_based(session, url, "id", extra),
+        )
+        print(
+            "Boolean-based:",
+            check_sql_injection_boolean(session, url, "id", extra),
+        )
+    finally:
+        session.close()

@@ -1,5 +1,6 @@
 import hashlib
 from collections import Counter
+from urllib.parse import urlsplit, urlunsplit
 
 
 SCORING_RULES = {
@@ -47,10 +48,17 @@ SCORING_RULES = {
     },
     "missing_security_headers": {
         "severity": "low",
-        "confidence": 0.95,
+        "confidence": 0.7,
         "title": "Some browser safety settings are missing",
-        "description": "The website does not tell browsers to apply several helpful safety restrictions.",
-        "remediation": "Add a Content Security Policy, Referrer Policy, and Permissions Policy appropriate for the application.",
+        "description": "Recommended browser-policy headers were absent from the observed response. This is a hardening observation, not proof of exploitability.",
+        "remediation": "Review and configure Content Security Policy, Referrer Policy, Permissions Policy, content-type and framing protections, and HSTS where appropriate.",
+    },
+    "insecure_session_cookie": {
+        "severity": "medium",
+        "confidence": 0.8,
+        "title": "An authentication/session cookie is missing security attributes",
+        "description": "The observed authentication/session cookie lacks one or more browser protections.",
+        "remediation": "Set Secure and HttpOnly on authentication/session cookies and choose an appropriate SameSite policy.",
     },
     "insecure_transport": {
         "severity": "high",
@@ -107,8 +115,25 @@ def _finding_id(finding: dict) -> str:
     return hashlib.sha1(identity.encode("utf-8")).hexdigest()[:12]
 
 
+def _redact_report_url(value: str) -> str:
+    try:
+        parsed = urlsplit(value)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return "[invalid URL]"
+    if parsed.scheme.lower() not in {"http", "https"} or not hostname:
+        return value
+    display_host = f"[{hostname}]" if ":" in hostname else hostname
+    netloc = f"{display_host}:{port}" if port is not None else display_host
+    return urlunsplit((parsed.scheme.lower(), netloc, parsed.path, "", ""))
+
+
 def score_finding(finding: dict) -> dict:
     result = dict(finding)
+    location = result.get("location")
+    if isinstance(location, str):
+        result["location"] = _redact_report_url(location)
     rule = SCORING_RULES.get(finding.get("type"), {
         "severity": "info",
         "confidence": 0.4,
@@ -117,7 +142,7 @@ def score_finding(finding: dict) -> dict:
         "remediation": None,
     })
     result.update({
-        "id": _finding_id(finding),
+        "id": _finding_id(result),
         "severity": rule["severity"],
         "confidence": rule["confidence"],
         "title": rule["title"],
@@ -129,18 +154,24 @@ def score_finding(finding: dict) -> dict:
 
 
 def score_findings(findings: list[dict]) -> list[dict]:
-    return sorted(
-        (score_finding(finding) for finding in findings if "error" not in finding),
-        key=lambda item: item["score"],
-        reverse=True,
-    )
+    scored_findings = []
+    seen_ids = set()
+    for finding in findings:
+        if "error" in finding:
+            continue
+        scored = score_finding(finding)
+        if scored["id"] not in seen_ids:
+            seen_ids.add(scored["id"])
+            scored_findings.append(scored)
+    return sorted(scored_findings, key=lambda item: item["score"], reverse=True)
 
 
 def build_scan_report(target: str, findings: list[dict]) -> dict:
     scored_findings = score_findings(findings)
     severities = Counter(item["severity"] for item in scored_findings)
+    report_target = _redact_report_url(target) if "://" in target else target
     return {
-        "target": target,
+        "target": report_target,
         "total_findings": len(scored_findings),
         "severity_counts": dict(severities),
         "risk_score": round(sum(item["score"] for item in scored_findings), 2),
